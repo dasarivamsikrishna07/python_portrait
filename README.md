@@ -24,7 +24,14 @@ The method follows Aaron Hertzmann's *Painterly Rendering with Curved Brush Stro
 4. **Real paint.** Wide strokes are laid as bundles of bristles, each with a different load of paint. A height map
    records how thick the paint is; at the end it is lit from the upper left like impasto, over a faint canvas weave,
    with a soft varnish sheen. The canvas starts on a warm toned ground, so any gap reads as underpainting.
-5. **Faces, when there are any.** The desktop studio finds faces with OpenCV and keeps its finest brush for them.
+5. **Faces, painted like a portrait.** When the picture has faces, each one is found with its eyes, brows, nose and
+   lips (any skin tone, tilted heads included). Skin is then built up in thin, overlapping strokes that follow the
+   form of the face, without the extra contrast or relief that would read as age, and a *Face and eyes* stage paints
+   the features with brushes sized to the face, not to the picture. They stay visible brushstrokes, never a copy of
+   the photo. The web app uses Google's [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker),
+   run inside the page (the library and model are downloaded from a CDN; the photo is never sent anywhere); the
+   desktop studio uses OpenCV's [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+   detector (`models/`, MIT licence), falling back to a Haar cascade.
 
 | | |
 |---|---|
@@ -84,12 +91,14 @@ OpenCV 5 removed the Haar face detectors, hence the `<5` pin.
 ```text
 python_portrait/
 ├── painterly.py        # painting engine (Python, NumPy + OpenCV)
+├── models/             # YuNet face detector (OpenCV Zoo, MIT)
 ├── studio.py           # desktop studio (pygame)
 ├── web/
 │   ├── index.html      # web studio
 │   ├── style.css
 │   ├── app.js          # stages, views and controls
 │   ├── painterly.js    # the engine, ported to JavaScript
+│   ├── faces.js        # face finder (MediaPipe Face Landmarker, in the browser)
 │   └── sample.jpg      # the sample picture
 ├── docs/               # README images
 └── .github/workflows/pages.yml

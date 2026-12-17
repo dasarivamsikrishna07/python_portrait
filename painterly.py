@@ -2,34 +2,40 @@
 
 The method follows Hertzmann, "Painterly Rendering with Curved Brush Strokes of Multiple Sizes"
 (SIGGRAPH 1998): paint coarse to fine, and let each finer brush touch only the places where the canvas
-still differs from the photo. Detail then lands on eyes, lips and hair edges while flat areas stay calm.
+still differs from the photo. Detail then lands on edges and texture while flat areas stay calm.
 
 On top of that:
-  * stroke direction comes from a smoothed structure-tensor flow field, so strokes run along hair and
-    around the jaw instead of jittering pixel to pixel;
+  * stroke direction comes from a smoothed structure-tensor flow field, so strokes run along hair, ridges
+    and shorelines instead of jittering pixel to pixel;
   * every stroke is laid down as a bundle of bristles with slightly different loads of paint;
   * a height map records how thick the paint is, and at the end it is lit like impasto, over a faint
     canvas weave, with a soft varnish highlight;
   * the canvas starts toned with a warm ground (an imprimatura), so any gap reads as underpainting;
-  * the photo gets a painter's tonal push first (local contrast, a gentle S-curve, vibrance);
-  * the two finest brushes work harder along outlines, and the finest is kept for the face when one is found;
-  * the paint fills the photo's rectangle exactly (pad=0 by default), so the edges are clean and straight.
+  * the photo gets a painter's tonal push first (local contrast, a gentle S-curve, vibrance), except on skin;
+  * faces (found with OpenCV's YuNet detector, any skin tone, tilted heads included) are painted like a
+    portrait: skin in thin blended layers that follow its form, then the eyes, brows, nose and lips with
+    brushes sized to the face. They stay brushstrokes, never a copy of the photo;
+  * the paint fills the photo's rectangle exactly, so the edges are clean and straight.
 
 Usage:
     p = Painterly(rgb_image)              # PIL image or HxWx3 uint8 array
-    p.find_face()                         # optional: portraits get a finer brush on the face
+    p.find_face()                         # optional: faces get their own brushwork
     vis = p.analyse()                     # flow field; returns a picture of it
-    for layer in range(len(LAYERS)):
-        R, ref, starts = p.plan(layer)
-        for x, y in starts:
-            p.stroke(x, y, R, ref, LAYERS[layer][4], LAYERS[layer][5])
-    final = p.lit()                       # float HxWx3 in 0..1, including the border
+    for L in p.layers():
+        plan = p.plan(L)
+        for x, y in plan["starts"]:
+            p.stroke(x, y, plan)
+    final = p.lit()                       # float HxWx3 in 0..1
 """
 import math
+import os
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+YUNET = os.path.join(HERE, "models", "face_detection_yunet_2023mar.onnx")
 
 GROUND = np.array([0.43, 0.34, 0.26], np.float32)    # warm toned ground, like raw umber thinned out
 LAYERS = (
@@ -38,7 +44,16 @@ LAYERS = (
     ("Big shapes",   8.5, 0.080, 6, 10, 0.40),
     ("Form",         5.0, 0.075, 10, 10, 0.50),
     ("Detail",       2.9, 0.075, 16, 8, 0.60),
-    ("Fine detail",  1.25, 0.050, 24, 4, 0.65),
+    ("Fine detail",  1.25, 0.0625, 24, 4, 0.65),
+)
+# the face's own layers: brush radius as a fraction of the face width, threshold, strokes per frame, max steps,
+# thickness, where, and how opaque the paint is. Skin is built up in thin overlapping layers (threshold 0: the
+# whole face gets a pass); the features get smaller brushes and shorter strokes.
+FACE_LAYERS = (
+    ("Skin",          1 / 28, 0.0,   10, 6, 0.32, "face", 0.55),
+    ("Skin detail",   1 / 50, 0.0,   14, 5, 0.36, "face", 0.55),
+    ("Features",      1 / 80, 0.02,  16, 4, 0.42, "feature", 0.80),
+    ("Eyes and lips", 1 / 160, 0.02, 22, 3, 0.45, "feature", 0.90),
 )
 # where the picture has no edges, strokes take a painter's default direction: a diagonal cross-hatch
 # behind a portrait, near-horizontal for skies and water in everything else
@@ -56,7 +71,6 @@ class Painterly:
         self.h, self.w = self.src.shape[:2]
         self.pad = pad
         self.k = max(self.h, self.w) / 800.0            # brush scale: the same look at any resolution
-        self.src = enhance(self.src, self.k)            # what the brush paints toward
         self.rng = np.random.default_rng(seed)
         cv2.setRNGSeed(seed)
         H, W = self.h + 2 * pad, self.w + 2 * pad
@@ -70,15 +84,85 @@ class Painterly:
         self.canvas *= (1 + 0.035 * self.weave)[..., None]
         self.height = np.zeros((H, W), np.float32)
         self.angle = self.strength = self.edge = None
-        self.face = None
-        self.face_mask = None
+        self.faces = []                                  # [(x, y, w, h, landmarks 5x2)]
+        self.face = None                                 # the largest, as (x, y, w, h)
+        self.face_mask = self.feature_mask = None
+        self.face_width = 0.0
         self.eyes = None
         self.strokes = 0
+
+    # ------------------------------------------------------------------ the subject
+    def find_face(self):
+        """Faces as soft masks: the face's oval, and its eyes and brows, nose and lips. Uses YuNet (a small
+        CNN that copes with any skin tone and tilted heads); falls back to OpenCV's Haar cascade."""
+        g8 = (np.clip(self.src, 0, 1) * 255).astype(np.uint8)
+        faces = []
+        if os.path.exists(YUNET) and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                det = cv2.FaceDetectorYN.create(YUNET, "", (self.w, self.h), 0.6, 0.3, 50)
+                _, found = det.detect(cv2.cvtColor(g8, cv2.COLOR_RGB2BGR))
+                for f in (found if found is not None else []):
+                    x, y, fw, fh = map(float, f[:4])
+                    faces.append((x, y, fw, fh, np.asarray(f[4:14], np.float32).reshape(5, 2)))
+            except cv2.error:
+                faces = []
+        if not faces and hasattr(cv2, "CascadeClassifier"):
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            m = min(self.h, self.w)
+            for x, y, fw, fh in cascade.detectMultiScale(cv2.cvtColor(g8, cv2.COLOR_RGB2GRAY), 1.1, 5, minSize=(m // 8, m // 8)):
+                # landmarks by proportion: right eye, left eye, nose tip, right and left mouth corners
+                lm = np.array([[.32, .40], [.68, .40], [.5, .58], [.36, .76], [.64, .76]], np.float32) * [fw, fh] + [x, y]
+                faces.append((float(x), float(y), float(fw), float(fh), lm))
+        faces = [f for f in faces if f[2] > 24]
+        if not faces:
+            return None
+        self.faces = faces
+        big = max(faces, key=lambda f: f[2] * f[3])
+        self.face = tuple(int(v) for v in big[:4])
+        self.face_width = big[2]
+        self.eyes = tuple(tuple(map(float, p)) for p in sorted(big[4][:2].tolist()))
+        face, feat = np.zeros((self.h, self.w), np.float32), np.zeros((self.h, self.w), np.float32)
+        for x, y, fw, fh, lm in faces:
+            re, le, nose, rm, lmo = lm
+            roll = math.degrees(math.atan2(le[1] - re[1], le[0] - re[0]))   # head tilt from the eye line
+            eye_c = (re + le) / 2
+            mouth = (rm + lmo) / 2
+            span = float(np.linalg.norm(le - re)) or fw * 0.36
+            # the face oval: centred between the eyes and the mouth, about 2 eye-spans wide
+            centre = eye_c + (mouth - eye_c) * 0.35
+            cv2.ellipse(face, tuple(int(v) for v in np.round(centre)), (int(span * 1.05), int(span * 1.45)), roll, 0, 360, 1.0, -1)
+            up = np.array([math.sin(math.radians(roll)), -math.cos(math.radians(roll))], np.float32)
+            for e in (re, le):                           # each eye with its brow above it
+                c = e + up * span * 0.12
+                cv2.ellipse(feat, tuple(int(v) for v in np.round(c)), (int(span * 0.36), int(span * 0.26)), roll, 0, 360, 1.0, -1)
+            nc = (eye_c + nose) / 2 + (nose - eye_c) * 0.15   # the nose, from the bridge to the nostrils
+            nl = float(np.linalg.norm(nose - eye_c))
+            cv2.ellipse(feat, tuple(int(v) for v in np.round(nc)), (int(span * 0.24), int(nl * 0.62 + 2)), roll, 0, 360, 1.0, -1)
+            ml = float(np.linalg.norm(lmo - rm))
+            cv2.ellipse(feat, tuple(int(v) for v in np.round(mouth)), (int(ml * 0.68 + 2), int(span * 0.2)), roll, 0, 360, 1.0, -1)
+        fw = self.face_width
+        self.face_mask = cv2.GaussianBlur(face, (0, 0), max(1.5, fw * 0.035))
+        self.feature_mask = cv2.GaussianBlur(feat, (0, 0), max(1.0, fw * 0.02))
+        return self.face
+
+    def layers(self):
+        """The layers this picture gets: the five general ones, then the face's own when there is a face."""
+        out = []
+        for i, (name, r0, thresh, per_frame, steps, thick) in enumerate(LAYERS):
+            out.append(dict(name=name, R=max(1.2, r0 * self.k), thresh=thresh * (1.25 if i == len(LAYERS) - 1 else 1),
+                            per_frame=per_frame, steps=steps, thick=thick, edges=i >= len(LAYERS) - 2, region=None,
+                            alpha=OPACITY))
+        if self.face_mask is not None:
+            for name, frac, thresh, per_frame, steps, thick, region, alpha in FACE_LAYERS:
+                out.append(dict(name=name, R=max(1.6 if region == "face" else 0.9, frac * self.face_width), thresh=thresh,
+                                per_frame=per_frame, steps=steps, thick=thick, edges=False, region=region, alpha=alpha))
+        return out
 
     # ------------------------------------------------------------------ analysis
     def analyse(self, background_angle=None):
         """Flow field from two structure tensors: a fine one for edges, a broad one for calm areas.
         Returns an RGB uint8 picture of it (hue = stroke direction, brightness = edge strength)."""
+        self.src = enhance(self.src, self.k, self.face_mask)   # what the brush paints toward
         gray = cv2.cvtColor(self.src, cv2.COLOR_RGB2GRAY)
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
@@ -100,19 +184,23 @@ class Painterly:
         vx = wgt * fx / nf + (1 - wgt) * bx / nb
         vy = wgt * fy / nf + (1 - wgt) * by / nb
         self.strength = np.sqrt(energy).astype(np.float32)
-        # calm areas (backdrop, smooth cheeks) get a diagonal with a slow wander instead of following the
-        # faint vignette gradient, which would otherwise paint concentric swirls
         rel = self.strength / (float(np.percentile(self.strength, 90)) + 1e-6)
         self.edge = np.clip(rel - 0.15, 0, 1).astype(np.float32)   # 0 in flat areas, 1 on strong outlines
         edge = np.clip((rel - 0.10) / 0.30, 0, 1) * np.clip(coh * 2.0, 0, 1)
+        # calm areas take a painter's default direction with a slow wander; on skin, the broad form of the face
         wander = cv2.GaussianBlur(noise((self.h, self.w), 1.0), (0, 0), 30 * self.k)
         wander *= 0.45 / (wander.std() + 1e-6)
         if background_angle is None:
-            background_angle = BACKGROUND_ANGLE["portrait" if self.face else "scene"]
+            background_angle = BACKGROUND_ANGLE["portrait" if self.faces else "scene"]
         base = 2 * (background_angle + wander)
+        cx, cy = np.cos(base), np.sin(base)
+        if self.face_mask is not None:
+            f = np.clip(self.face_mask * 1.5, 0, 1)
+            cx, cy = (1 - f) * cx + f * bx / nb, (1 - f) * cy + f * by / nb
+        nc = np.sqrt(cx * cx + cy * cy) + 1e-9
         n = np.sqrt(vx * vx + vy * vy) + 1e-9
-        vx = edge * vx / n + (1 - edge) * np.cos(base)
-        vy = edge * vy / n + (1 - edge) * np.sin(base)
+        vx = edge * vx / n + (1 - edge) * cx / nc
+        vy = edge * vy / n + (1 - edge) * cy / nc
         self.angle = (0.5 * np.arctan2(vy, vx)).astype(np.float32)
 
         hue = ((self.angle % math.pi) / math.pi * 179).astype(np.uint8)
@@ -121,50 +209,11 @@ class Painterly:
         hsv = np.dstack([hue, np.full_like(hue, 140), val])
         return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
 
-    def find_face(self):
-        """Largest frontal face, as a soft mask; the finest brush is kept for it."""
-        if not hasattr(cv2, "CascadeClassifier"):
-            return None
-        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        g8 = (cv2.cvtColor(self.src, cv2.COLOR_RGB2GRAY) * 255).astype(np.uint8)
-        m = min(self.h, self.w)
-        faces = cascade.detectMultiScale(g8, 1.1, 5, minSize=(m // 8, m // 8))
-        if len(faces) == 0:
-            return None
-        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-        self.face = (int(x), int(y), int(fw), int(fh))
-        mask = np.zeros((self.h, self.w), np.float32)
-        cv2.ellipse(mask, (int(x + fw / 2), int(y + fh * 0.48)), (int(fw * 0.62), int(fh * 0.75)), 0, 0, 360, 1.0, -1)
-        self.face_mask = cv2.GaussianBlur(mask, (0, 0), max(2.0, fw * 0.08))
-        self.eyes = self.find_eyes(g8)
-        return self.face
-
-    def find_eyes(self, g8):
-        """Both eyes inside the found face, each settled on its pupil; proportions if the detector misses."""
-        fx, fy, fw, fh = self.face
-        upper = g8[fy:fy + int(fh * 0.6), fx:fx + fw]
-        found = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_eye.xml") \
-            .detectMultiScale(upper, 1.1, 6, minSize=(max(4, fw // 9), max(4, fw // 9)))
-        found = sorted(found, key=lambda e: e[2] * e[3], reverse=True)[:2]
-        if len(found) < 2:
-            return (fx + fw * 0.32, fy + fh * 0.40), (fx + fw * 0.68, fy + fh * 0.40)
-        blur = cv2.GaussianBlur(g8, (0, 0), 1.5)
-        centers = []
-        for ex, ey, ew, eh in found:
-            cx, cy = fx + ex + ew // 2, fy + ey + eh // 2
-            r = max(2, ew // 5)
-            patch = blur[max(0, cy - r):cy + r + 1, max(0, cx - r):cx + r + 1]
-            py, px = np.unravel_index(int(np.argmin(patch)), patch.shape)
-            centers.append((float(max(0, cx - r) + px), float(max(0, cy - r) + py)))
-        centers.sort()
-        return centers[0], centers[1]
-
     # ------------------------------------------------------------------ painting
-    def plan(self, layer):
+    def plan(self, L):
         """Where this layer's brush should start strokes: one per grid cell whose average error is too
         high, placed at the worst pixel in that cell, in random order."""
-        _, r0, thresh = LAYERS[layer][:3]
-        R = max(1.2, r0 * self.k)
+        R = L["R"]
         ref = cv2.GaussianBlur(self.src, (0, 0), max(0.5, R * REF_BLUR))
         p, h, w = self.pad, self.h, self.w
         diff = np.sqrt(((self.canvas[p:p + h, p:p + w] - ref) ** 2).sum(2))
@@ -176,38 +225,37 @@ class Painterly:
             return a.reshape(hb, g, wb, g).transpose(0, 2, 1, 3).reshape(hb, wb, g * g)
         cells = cells_of(diff)
         mean, worst = cells.mean(2), cells.argmax(2)
-        limit = np.full((hb, wb), thresh, np.float32)
-        last = layer == len(LAYERS) - 1
-        if layer >= len(LAYERS) - 2 and self.edge is not None:
-            limit *= 1 - 0.55 * cells_of(self.edge).mean(2)   # finest brushes work harder along outlines
-        if self.face_mask is not None:
-            fm = cells_of(self.face_mask)[:, :, (g // 2) * g + g // 2]
-            limit *= 1 - 0.40 * fm                       # be more exacting on the face
-            if last:
-                limit[fm < 0.08] = np.inf                # the finest brush only works on the face
-        if last and self.face_mask is None:
-            limit *= 1.25                                # no face: fine detail wherever the picture still differs
+        limit = np.full((hb, wb), L["thresh"], np.float32)
+        if L["edges"] and self.edge is not None:
+            limit *= 1 - 0.55 * cells_of(self.edge).mean(2)   # finest general brushes work harder along outlines
+            if self.face_mask is not None:                    # ... but leave faces to the face layers
+                limit[cells_of(self.face_mask).mean(2) > 0.55] = np.inf
+        region = {"face": self.face_mask, "feature": self.feature_mask}.get(L["region"])
+        if region is not None:
+            limit[cells_of(region).mean(2) < 0.3] = np.inf
         ys, xs = np.nonzero(mean > limit)
         off = worst[ys, xs]
         px = np.minimum(xs * g + off % g, w - 1)
         py = np.minimum(ys * g + off // g, h - 1)
         order = self.rng.permutation(len(px))
-        return R, ref, list(zip(px[order].tolist(), py[order].tolist()))
+        return dict(R=R, ref=ref, starts=list(zip(px[order].tolist(), py[order].tolist())), soft=L["region"] is not None,
+                    steps=L["steps"], thick=L["thick"], alpha=L["alpha"])
 
-    def stroke(self, x0, y0, R, ref, max_steps, thickness=0.6):
+    def stroke(self, x0, y0, plan):
         """Trace one curved stroke from (x0, y0) along the flow and lay it down. Returns its bounding box
         in canvas coordinates (x0, y0, x1, y1), or None."""
         h, w, p = self.h, self.w, self.pad
+        R, ref, soft = plan["R"], plan["ref"], plan["soft"]
         canvas, angle = self.canvas, self.angle
         c = ref[y0, x0].astype(np.float32)
-        # a little variation in value and temperature, like paint mixed by hand
-        j = 0.022 if R > 3 else 0.010                    # fine strokes mix their paint more carefully
+        # a little variation in value and temperature, like paint mixed by hand; mixed carefully on a face
+        j = 0.006 if soft else 0.022 if R > 3 else 0.010
         c = np.clip(c * (1 + self.rng.normal(0, j)) + self.rng.normal(0, j / 3, 3), 0, 1).astype(np.float32)
         min_steps = 2 if R > 3 else 1
         pts = [(float(x0), float(y0))]
         x, y = float(x0), float(y0)
         pdx = pdy = 0.0
-        for i in range(max_steps):
+        for i in range(plan["steps"]):
             xi, yi = int(x), int(y)
             if i >= min_steps:
                 # stop once the canvas here is already closer to the photo than this stroke's colour
@@ -234,9 +282,9 @@ class Painterly:
             a = float(angle[y0, x0])
             pts.append((x0 + math.cos(a) * R * 0.8, y0 + math.sin(a) * R * 0.8))
         self.strokes += 1
-        return self.render(np.asarray(pts, np.float32), c, R, thickness)
+        return self.render(np.asarray(pts, np.float32), c, R, plan["thick"], soft, plan["alpha"])
 
-    def render(self, P, color, R, thickness=0.6):
+    def render(self, P, color, R, thickness=0.6, soft=False, opacity=OPACITY):
         p = self.pad
         H, W = self.height.shape
         P = P + p
@@ -250,15 +298,16 @@ class Painterly:
         mask = np.zeros(shape, np.float32)
         cv2.polylines(mask, [((P - origin) * 16).round().astype(np.int32).reshape(-1, 1, 2)],
                       False, 1.0, thick, cv2.LINE_AA, 4)
+        spread = 0.35 if soft else 1.0                   # on skin the bristles barely show: blended paint
 
         if R < 3.0:
             # a brush this small has no visible bristle tracks: one stroke with its own load of paint
             v = float(self.rng.uniform(0.5, 1.0))
-            alpha = mask * (OPACITY * (0.8 + 0.2 * v))
+            alpha = mask * (opacity if soft else opacity * (0.8 + 0.2 * v))
             region = self.canvas[y0:y1, x0:x1]
-            region += (color * (0.95 + 0.1 * v) - region) * alpha[..., None]
+            region += (color * (1 + spread * (0.1 * v - 0.05)) - region) * alpha[..., None]
             hg = self.height[y0:y1, x0:x1]
-            hg += (thickness * (0.55 + 0.45 * v) - hg) * (alpha * 0.85)
+            hg += (thickness * (0.55 + 0.45 * v) - hg) * (mask * OPACITY * 0.85)
             return x0, y0, x1, y1
 
         # bristles: thin parallel tracks across the stroke width, each carrying a different load
@@ -273,25 +322,30 @@ class Painterly:
             cv2.polylines(tex, [Q.round().astype(np.int32).reshape(-1, 1, 2)], False, float(v), bt, cv2.LINE_AA, 4)
         bristle = np.where(tex > 0, tex, 0.7)
 
-        alpha = mask * (OPACITY * (0.8 + 0.2 * bristle))
-        shade = 0.95 + 0.1 * bristle                     # bristle tracks a touch lighter or darker
+        alpha = mask * (opacity if soft else opacity * (0.8 + 0.2 * bristle))
+        shade = 1 + spread * (0.1 * bristle - 0.05)      # bristle tracks a touch lighter or darker
         region = self.canvas[y0:y1, x0:x1]
-        a3 = alpha[..., None]
-        region += (color[None, None, :] * shade[..., None] - region) * a3
+        region += (color[None, None, :] * shade[..., None] - region) * alpha[..., None]
         hg = self.height[y0:y1, x0:x1]
-        hg += (thickness * (0.55 + 0.45 * bristle) - hg) * (alpha * 0.85)
+        hg += (thickness * (0.55 + 0.45 * bristle) - hg) * (mask * OPACITY * 0.85)
         return x0, y0, x1, y1
 
     # ------------------------------------------------------------------ finish
     def lit(self, bump=1.35):
         """The canvas lit from the upper left: impasto ridges catch light and cast a little shade,
         the weave shows faintly, and a soft varnish sheen sits on the thickest paint."""
+        p = self.pad
+        fm = np.zeros(self.height.shape, np.float32)
+        if self.face_mask is not None:
+            fm[p:p + self.h, p:p + self.w] = self.face_mask
         hgt = cv2.GaussianBlur(self.height, (0, 0), 1.2 * max(1.0, self.k)) + 0.06 * self.weave
-        # a light unsharp mask on the paint: crisp stroke edges, like fresh paint, without halos
-        paint = np.clip(self.canvas * 1.3 - cv2.GaussianBlur(self.canvas, (0, 0), 0.8) * 0.3, 0, 1)
+        # a light unsharp mask on the paint: crisp stroke edges, like fresh paint; gentler on skin
+        amount = (0.3 - 0.24 * fm)[..., None]
+        paint = np.clip(self.canvas + amount * (self.canvas - cv2.GaussianBlur(self.canvas, (0, 0), 0.8)), 0, 1)
         gx = cv2.Sobel(hgt, cv2.CV_32F, 1, 0, ksize=3) / 8.0
         gy = cv2.Sobel(hgt, cv2.CV_32F, 0, 1, ksize=3) / 8.0
-        nx, ny = -gx * bump, -gy * bump
+        b = bump * (1 - 0.6 * fm)                        # skin gets a gentler relief
+        nx, ny = -gx * b, -gy * b
         inv = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
         lx, ly, lz = LIGHT
         diffuse = (nx * lx + ny * ly + lz) * inv
@@ -304,17 +358,19 @@ class Painterly:
         return np.clip(out, 0, 1).astype(np.float32)
 
 
-def enhance(src, k=1.0):
+def enhance(src, k=1.0, face_mask=None):
     """A painter doesn't copy the photo's tones: local contrast ("clarity") from a wide blur, a gentle
-    S-curve, and vibrance that lifts muted colours more than saturated ones."""
+    S-curve, and vibrance that lifts muted colours more than saturated ones. Skin is left alone: contrast
+    there reads as age."""
+    amt = 1.0 if face_mask is None else (1 - np.clip(face_mask * 1.4, 0, 1))
     L = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY)
     wide = cv2.GaussianBlur(L, (0, 0), max(6.0, 22.0 * k))
-    l = L + 0.16 * (L - wide)
-    l = np.clip(l + 0.25 * l * (1 - l) * (2 * l - 1), 0, 1)
+    l = L + 0.16 * amt * (L - wide)
+    l = np.clip(l + 0.25 * amt * l * (1 - l) * (2 * l - 1), 0, 1)
     c = src + (l - L)[..., None]
     mx, mn = c.max(2), c.min(2)
     sat = np.where(mx > 1e-4, (mx - mn) / np.maximum(mx, 1e-4), 0)
-    boost = (1 + 0.14 * (1 - sat))[..., None]
+    boost = (1 + 0.14 * amt * (1 - sat))[..., None]
     return np.ascontiguousarray(np.clip(l[..., None] + (c - l[..., None]) * boost, 0, 1).astype(np.float32))
 
 

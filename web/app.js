@@ -1,17 +1,32 @@
 // Oil Painting Studio (web): drop a photo, watch every stage of the painting live. Nothing is uploaded.
 import { GROUND, LAYERS, Painterly } from "./painterly.js";
+import { findFaces, loadFaceFinder } from "./faces.js";
 
 const PAD = 0; // the painting fills the photo's rectangle exactly: clean, straight edges
 const LONG_SIDE = 1280; // working resolution; Save PNG writes this size
-const STAGES = ["Load photo", "Read the flow", ...LAYERS.map((l) => l[0]), "Light and varnish"];
-const GROUPS = [["Prepare", 0, 2], ["Paint", 2, 2 + LAYERS.length], ["Finish", 2 + LAYERS.length, STAGES.length]];
+const STAGES = ["Load photo", "Find the subject", "Read the flow", ...LAYERS.map((l) => l[0]), "Face and eyes", "Light and varnish"];
+// what each stage is doing, in a sentence, shown under the stage name while it runs
+const DESCRIBE = [
+  "Fitting the photo onto a canvas toned with warm umber.",
+  "Looking for faces, so eyes and lips can get the finest brush.",
+  "Reading which way every edge runs. The strokes will follow it.",
+  "Big masses of colour with a broad brush, like an underpainting.",
+  "The main shapes and values, with a large brush.",
+  "Turning the forms with mid-sized strokes.",
+  "Smaller strokes, only where the painting still differs from the photo.",
+  "Outlines and texture with the finest general brush.",
+  "Soft, blended skin first, then the eyes, brows, nose and lips.",
+  "Lighting the relief of the paint, then a thin varnish sheen.",
+];
+const SUBJECT = 1, FLOW = 2, PAINT = 3, FACE = PAINT + LAYERS.length, LIGHT = FACE + 1;
+const GROUPS = [["Prepare", 0, PAINT], ["Paint", PAINT, LIGHT], ["Finish", LIGHT, STAGES.length]];
 const $ = (id) => document.getElementById(id);
 const els = {
   app: $("app"), head: $("head"), title: $("stageTitle"), sub: $("stageSub"), note: $("stageNote"), segments: $("segments"),
   viewport: $("viewport"), empty: $("empty"), art: $("artwork"), toast: $("toast"), toolbar: $("toolbar"), legend: $("legend"),
-  photo: $("photoC"), flow: $("flowC"), paint: $("paintC"), lit: $("litC"), height: $("heightC"),
+  photo: $("photoC"), flow: $("flowC"), paint: $("paintC"), lit: $("litC"), height: $("heightC"), mark: $("markC"),
   scan: $("scanline"), split: $("split"), tagL: $("tagLeft"), tagR: $("tagRight"),
-  file: $("fileInfo"), timeline: $("timeline"), strokes: $("statStrokes"), time: $("statTime"),
+  desc: $("stageDesc"), file: $("fileInfo"), timeline: $("timeline"), strokes: $("statStrokes"), time: $("statTime"),
   open: $("openBtn"), choose: $("chooseBtn"), sample: $("sampleBtn"), pause: $("pauseBtn"), restart: $("restartBtn"),
   save: $("saveBtn"), zoom: $("zoomBtn"), input: $("fileInput"),
   side: $("sideFrame"), sideC: $("sideC"), sideInner: $("sideInner"), artInner: $("artInner"), artTag: $("artTag"),
@@ -19,7 +34,7 @@ const els = {
 
 const S = { job: null, gen: null, stage: -1, progress: new Array(STAGES.length).fill(0), view: "side", speed: 2,
   paused: false, done: false, painted: false, started: 0, finished: 0, name: "", source: null, split: 50, zoomed: false,
-  flowReady: false, scanRow: 0, layout: "" };
+  flowReady: false, scanRow: 0, layout: "", faces: null, subject: "", sublayer: "" };
 
 // ---------------------------------------------------------------- timeline
 function buildTimeline() {
@@ -63,16 +78,20 @@ function renderProgress() {
     els.title.textContent = "Finished";
     els.sub.textContent = `${S.job.strokes.toLocaleString("en-US")} strokes in ${t.toFixed(1)} s`;
     els.note.textContent = "Z to look closer · S to save";
+    els.desc.textContent = S.faces && S.faces.length ? "Finished. The face was painted with brushes sized to it; compare the two sides, or zoom in with Z."
+      : "Finished. Compare the two sides, switch views below, or zoom in with Z.";
   } else if (S.stage >= 0) {
     els.title.textContent = STAGES[S.stage];
     els.sub.textContent = `Stage ${S.stage + 1} of ${STAGES.length}`;
     els.note.textContent = S.paused ? "Paused" : `${Math.round(overall() * 100)}%`;
+    els.desc.textContent = S.stage === FACE && !(S.faces && S.faces.length) ? "No face in this picture, so nothing extra to paint here."
+      : S.stage === FACE && S.sublayer ? `${S.sublayer}: ${DESCRIBE[FACE]}` : DESCRIBE[S.stage] || "";
   }
 }
 const elapsed = () => (!S.started ? 0 : ((S.finished || performance.now()) - S.started) / 1000);
 
 // ---------------------------------------------------------------- views
-const available = (v) => !!S.job && ({ side: true, photo: true, flow: S.flowReady, painting: S.stage >= 2, compare: S.painted })[v];
+const available = (v) => !!S.job && ({ side: true, photo: true, flow: S.flowReady, painting: S.stage >= PAINT, compare: S.painted })[v];
 
 // Side by side: the photo on the left, the live stage on the right (blank canvas, flow, then the painting)
 function activeView() {
@@ -82,22 +101,26 @@ function activeView() {
 
 function renderView() {
   const v = activeView(), side = v === "side";
-  const right = side ? (S.stage === 1 ? "flow" : "painting") : v;
-  const show = { photo: right === "photo" || right === "compare", flow: right === "flow", paint: right === "painting" || right === "compare" };
+  const right = side ? (S.stage === SUBJECT ? "subject" : S.stage === FLOW ? "flow" : S.stage < PAINT ? "canvas" : "painting") : v;
+  const show = { photo: right === "photo" || right === "compare" || right === "subject", flow: right === "flow",
+    paint: right === "painting" || right === "compare" || right === "canvas" };
+  els.mark.classList.toggle("show", right === "subject" || (right === "photo" && S.stage === SUBJECT));
+  els.artInner.classList.toggle("dim", right === "subject");
   if (S.layout !== (side ? "side" : "one")) { S.layout = side ? "side" : "one"; fitArtwork(); }
   els.side.hidden = !side;
   els.artTag.hidden = !side;
-  els.artTag.textContent = right === "flow" ? "Flow" : S.stage < 2 ? "Canvas" : S.done ? "Painting" : "Painting live";
+  els.artTag.textContent = right === "subject" ? S.subject || "Looking for faces" : right === "flow" ? "Flow"
+    : right === "canvas" ? "Canvas" : S.done ? "Painting" : S.stage === FACE && S.sublayer ? `Painting the face · ${S.sublayer}` : "Painting live";
   els.photo.classList.toggle("show", show.photo);
   els.flow.classList.toggle("show", show.flow);
   els.paint.classList.toggle("show", show.paint);
-  els.lit.classList.toggle("show", right === "painting" && S.stage === STAGES.length - 1 && !S.painted);
+  els.lit.classList.toggle("show", right === "painting" && S.stage === LIGHT && !S.painted);
   els.photo.style.zIndex = v === "compare" ? 3 : 0;
   els.photo.style.clipPath = v === "compare" ? `inset(0 0 0 ${S.split}%)` : "none";
   els.split.hidden = els.tagL.hidden = els.tagR.hidden = v !== "compare";
   els.split.style.left = `${S.split}%`;
   els.split.setAttribute("aria-valuenow", Math.round(S.split));
-  els.scan.hidden = !(right === "flow" && S.stage === 1 && S.scanRow < S.job.h);
+  els.scan.hidden = !(right === "flow" && S.stage === FLOW && S.scanRow < S.job.h);
   if (!els.scan.hidden) els.scan.style.top = `${((PAD + S.scanRow) / (S.job.h + 2 * PAD)) * 100}%`;
   els.legend.hidden = right !== "flow";
   for (const b of document.querySelectorAll("#views button")) {
@@ -167,13 +190,14 @@ async function start(source, name) {
   sctx.drawImage(bmp, 0, 0, w, h);
 
   const W = w + 2 * PAD, H = h + 2 * PAD;
-  for (const c of [els.photo, els.flow, els.paint, els.lit, els.height, els.sideC]) { c.width = W; c.height = H; }
+  for (const c of [els.photo, els.flow, els.paint, els.lit, els.height, els.sideC, els.mark]) { c.width = W; c.height = H; }
+  loadFaceFinder().catch(() => {}); // starts downloading while the photo settles in
   const ground = `rgb(${GROUND.map((v) => Math.round(v * 255)).join(",")})`;
   for (const c of [els.photo, els.flow, els.sideC]) { const x = c.getContext("2d"); x.fillStyle = ground; x.fillRect(0, 0, W, H); }
   els.photo.getContext("2d").drawImage(small, PAD, PAD);
   els.sideC.getContext("2d").drawImage(small, PAD, PAD);
 
-  Object.assign(S, { job: new Painterly(small, els.paint, els.height, PAD), stage: -1, progress: new Array(STAGES.length).fill(0),
+  Object.assign(S, { job: new Painterly(small, els.paint, els.height), small, faces: null, subject: "", stage: -1, progress: new Array(STAGES.length).fill(0),
     view: "side", layout: "", paused: false, done: false, painted: false, started: performance.now(), finished: 0, name, source,
     split: 50, zoomed: false, flowReady: false, scanRow: 0 });
   S.gen = pipeline();
@@ -192,8 +216,30 @@ function* pipeline() {
   setStage(0);
   for (let i = 0; i < 40; i++) { progress(i / 39); yield; }
 
+  // find the subject: faces get their own, finer brushwork
+  setStage(SUBJECT);
+  yield;
+  let faces = null, failed = false;
+  const asked = performance.now();
+  findFaces(S.small).then((f) => { faces = f; }, (e) => { failed = true; console.warn("face finder:", e); });
+  while (faces === null && !failed) {
+    const t = performance.now() - asked;
+    if (t > 30000) { failed = true; break; }
+    progress(Math.min(0.85, t / 6000));
+    yield;
+  }
+  faces = faces || [];
+  job.setFaces(faces);
+  S.faces = faces;
+  window.__faces = faces.map((f) => Math.round(f.width));
+  drawMarks(faces);
+  S.subject = faces.length === 1 ? "Face found: eyes and lips get the finest brush"
+    : faces.length > 1 ? `${faces.length} faces found: each gets the finest brush`
+    : failed ? "Couldn't load the face finder: painting without it" : "No face here: every part gets the same care";
+  for (let f = 0; f < 70; f++) { progress(0.85 + (0.15 * f) / 69); yield; }
+
   // the flow field, revealed row by row
-  setStage(1);
+  setStage(FLOW);
   yield; // let the stage name show before the analysis
   const vis = yield* job.analyse();
   S.flowReady = true;
@@ -206,22 +252,19 @@ function* pipeline() {
     yield;
   }
 
-  // layer by layer, coarse to fine
+  // layer by layer, coarse to fine; then the face, with brushes sized to the face
+  const layers = job.layers();
   for (let li = 0; li < LAYERS.length; li++) {
-    setStage(2 + li);
-    const plan = yield* job.plan(li), [, , , perFrame, maxSteps, thickness] = LAYERS[li];
-    let i = 0;
-    while (i < plan.starts.length) {
-      if (S.paused) { yield; continue; }
-      const t0 = performance.now(), budget = Math.min(16, 8 + S.speed), n = perFrame * S.speed;
-      for (let k = 0; k < n && i < plan.starts.length && performance.now() - t0 < budget; k++) job.stroke(plan.starts[i++], plan, maxSteps, thickness);
-      progress(i / plan.starts.length);
-      yield;
-    }
+    setStage(PAINT + li);
+    yield* paintLayer(layers[li], 0, 1);
   }
+  setStage(FACE);
+  const faceLayers = layers.slice(LAYERS.length);
+  if (!faceLayers.length) for (let f = 0; f < 24; f++) { progress(f / 23); yield; }
+  for (let fi = 0; fi < faceLayers.length; fi++) yield* paintLayer(faceLayers[fi], fi / faceLayers.length, 1 / faceLayers.length);
 
   // light and varnish: the relief catches the light
-  setStage(STAGES.length - 1);
+  setStage(LIGHT);
   yield;
   const lit = yield* job.lit();
   els.lit.getContext("2d").putImageData(lit, 0, 0);
@@ -236,9 +279,39 @@ function* pipeline() {
   say("Finished. Press S to save it.");
 }
 
+// one layer of strokes, a frame's budget at a time; progress runs from p0 over the span
+function* paintLayer(L, p0, span) {
+  S.sublayer = L.region ? L.name : "";
+  const job = S.job, plan = yield* job.plan(L);
+  let i = 0;
+  while (i < plan.starts.length) {
+    if (S.paused) { yield; continue; }
+    const t0 = performance.now(), budget = Math.min(16, 8 + S.speed), n = L.perFrame * S.speed;
+    for (let k = 0; k < n && i < plan.starts.length && performance.now() - t0 < budget; k++) job.stroke(plan.starts[i++], plan);
+    progress(p0 + span * (i / plan.starts.length));
+    yield;
+  }
+}
+
+// the faces the painter found, outlined over the photo: face, eyes, brows, nose and lips
+function drawMarks(faces) {
+  const ctx = els.mark.getContext("2d"), k = Math.max(1, S.job.k);
+  ctx.clearRect(0, 0, els.mark.width, els.mark.height);
+  ctx.lineJoin = "round";
+  const poly = (p) => { ctx.beginPath(); p.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); };
+  for (const f of faces) {
+    ctx.setLineDash([6 * k, 5 * k]); ctx.lineWidth = 2 * k; ctx.strokeStyle = "rgba(242,235,226,.85)";
+    poly(f.oval); ctx.stroke();
+    ctx.setLineDash([]); ctx.lineWidth = 2.2 * k; ctx.strokeStyle = "#f0ba74";
+    for (const p of f.features) { poly(p); ctx.stroke(); }
+    ctx.fillStyle = "rgba(240,186,116,.18)";
+    for (const p of f.eyes) { poly(p); ctx.fill(); }
+  }
+}
+
 function tick() {
   if (S.gen) {
-    const holding = S.paused && S.stage < 2;
+    const holding = S.paused && S.stage < PAINT;
     if (!holding && S.gen.next().done) S.gen = null;
   }
   if (S.job) { renderProgress(); renderView(); }

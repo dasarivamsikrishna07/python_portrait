@@ -56,8 +56,9 @@ ZOOM_TO = 2.15
 SPEEDS = (1, 2, 4, 8)
 EXPORT_LONG_SIDE = 1600
 STAGE_NAMES = ("Load photo", "Find the subject", "Read the flow") + tuple(l[0] for l in LAYERS) + \
-              ("Light and varnish",)
-STAGE_GROUPS = (("Prepare", 0, 3), ("Paint", 3, 3 + len(LAYERS)), ("Finish", 3 + len(LAYERS), len(STAGE_NAMES)))
+              ("Face and eyes", "Light and varnish")
+FACE_STAGE = 3 + len(LAYERS)
+STAGE_GROUPS = (("Prepare", 0, 3), ("Paint", 3, FACE_STAGE + 1), ("Finish", FACE_STAGE + 1, len(STAGE_NAMES)))
 VIEWS = (("side", "Side by side"), ("painting", "Painting"), ("photo", "Photo"), ("edges", "Flow"), ("compare", "Compare"))
 
 
@@ -250,35 +251,22 @@ class PaintJob:
         if self.visual:
             self.painting = pygame.Surface(eng.canvas.shape[1::-1])
             self.sync(eng.canvas)
-        for li, layer in enumerate(LAYERS):
+        layers = eng.layers()
+        for li in range(len(LAYERS)):
             self.set_stage(3 + li)
-            R, ref, starts = eng.plan(li)
-            per_frame, max_steps, thickness = layer[3], layer[4], layer[5]
-            total, i = max(1, len(starts)), 0
-            while i < len(starts):
-                if self.paused:
-                    yield
-                    continue
-                t0 = time.perf_counter()
-                n = per_frame * self.speed if self.visual else 1 << 30
-                box = None
-                for _ in range(n):
-                    # speed raises the stroke count, but one step never spends more than `budget` painting
-                    if i >= len(starts) or time.perf_counter() - t0 > getattr(self, "budget", budget):
-                        break
-                    x, y = starts[i]
-                    i += 1
-                    b = eng.stroke(x, y, R, ref, max_steps, thickness)
-                    if b and self.visual:
-                        box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]), max(box[2], b[2]), max(box[3], b[3]))
-                self.strokes = eng.strokes
-                if box:
-                    self.sync(eng.canvas, box)
-                self.progress(i / total)
+            yield from self.paint_layer(layers[li], budget, 0.0, 1.0)
+        # 5. the face, with brushes sized to the face: blended skin, then eyes, brows, nose and lips
+        self.set_stage(FACE_STAGE)
+        face_layers = layers[len(LAYERS):]
+        if not face_layers and self.visual:
+            for f in range(24):
+                self.progress(f / 23)
                 yield
+        for fi, L in enumerate(face_layers):
+            yield from self.paint_layer(L, budget, fi / len(face_layers), 1 / len(face_layers))
 
-        # 5. light and varnish: the paint's relief catches the light
-        self.set_stage(3 + len(LAYERS))
+        # 6. light and varnish: the paint's relief catches the light
+        self.set_stage(FACE_STAGE + 1)
         lit = eng.lit()
         if self.visual:
             base, frames = eng.canvas.copy(), 45
@@ -291,6 +279,34 @@ class PaintJob:
         if self.visual:
             self.sync(lit)
         self.painted = True
+
+    def paint_layer(self, L, budget, p0, span):
+        """One layer of strokes, a frame's budget at a time; progress runs from p0 over span."""
+        eng = self.engine
+        plan = eng.plan(L)
+        starts = plan["starts"]
+        total, i = max(1, len(starts)), 0
+        while i < len(starts):
+            if self.paused:
+                yield
+                continue
+            t0 = time.perf_counter()
+            n = L["per_frame"] * self.speed if self.visual else 1 << 30
+            box = None
+            for _ in range(n):
+                # speed raises the stroke count, but one step never spends more than `budget` painting
+                if i >= len(starts) or time.perf_counter() - t0 > getattr(self, "budget", budget):
+                    break
+                x, y = starts[i]
+                i += 1
+                b = eng.stroke(x, y, plan)
+                if b and self.visual:
+                    box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]), max(box[2], b[2]), max(box[3], b[3]))
+            self.strokes = eng.strokes
+            if box:
+                self.sync(eng.canvas, box)
+            self.progress(p0 + span * i / total)
+            yield
 
     def write_png(self, path):
         """Save the finished painting. OpenCV encodes without holding the GIL, and tofile copes with
@@ -630,7 +646,8 @@ class Studio:
             self.art_rect = right
             b = self.draw_view(live, size)
             if b is not None:
-                label = {"blank": "Canvas", "eyes": "Looking for a face", "edges": "Flow"}.get(
+                found = "Face found: eyes and lips get the finest brush" if self.eyes else "No face here: every part gets the same care"
+                label = {"blank": "Canvas", "eyes": found if self.stages[1][2] >= 0.6 else "Looking for a face", "edges": "Flow"}.get(
                     live, "Painting" if self.done else "Painting live")
                 self.chip(label, (b.x + 14, b.y + 14))
         finally:
@@ -662,7 +679,7 @@ class Studio:
             shade.fill((0, 0, 0, 120))
             self.screen.blit(shade, bounds.topleft)
             p = min(1.0, self.stages[1][2] * 1.6)
-            if not self.eyes and p >= 1.0:
+            if not self.eyes and p >= 1.0 and self.active_view() != "side":   # side by side says it in the label
                 self.chip("No face here: every part gets the same care", bounds.center, center=True)
             if self.eyes:
                 face = self.job.engine.face if self.job.engine else None
