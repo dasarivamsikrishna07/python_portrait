@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oil Painting Studio</title>
+  <meta name="description" content="Drop any photo and watch it painted live as an oil painting, stroke by stroke. Runs entirely in your browser.">
+  <meta name="theme-color" content="#100d0c">
+  <meta property="og:title" content="Oil Painting Studio">
+  <meta property="og:description" content="Drop any photo and watch it painted live as an oil painting. Nothing is uploaded.">
+  <meta property="og:image" content="preview.jpg">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='7' fill='%23e2a65a'/%3E%3Cpath d='M24 8 14 18' stroke='%231e140b' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='11.5' cy='20.5' r='4.5' fill='%231e140b'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <main class="stage-panel" aria-label="Canvas">
+      <header class="stage-head" id="head" hidden>
+        <div class="stage-titles">
+          <h2 id="stageTitle">Load photo</h2>
+          <span class="muted" id="stageSub">Stage 1 of 8</span>
+        </div>
+        <span class="soft" id="stageNote">0%</span>
+        <div class="segments" id="segments" aria-hidden="true"></div>
+      </header>
+
+      <div class="viewport" id="viewport">
+        <section class="empty" id="empty">
+          <div class="drop-frame" aria-hidden="true"></div>
+          <div class="empty-body">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 48 40" width="64" height="54"><rect x="2" y="2" width="44" height="36" rx="5" fill="none" stroke="currentColor" stroke-width="3"/><path d="M6 33 18 18l8 10 6-6 10 11" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><circle cx="34" cy="12" r="4" fill="currentColor"/></svg>
+            </div>
+            <h2>Drop a photo here</h2>
+            <p class="muted">Landscapes, portraits, anything. JPG, PNG or WebP.</p>
+            <div class="empty-actions">
+              <button class="btn primary" id="chooseBtn" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m5 17 5-6 3 4 2-2 4 4"/></svg>
+                Choose a photo <kbd>O</kbd></button>
+              <button class="btn" id="sampleBtn" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4 10 14"/><circle cx="7.5" cy="16.5" r="3.5" class="fill"/></svg>
+                Try the sample</button>
+            </div>
+            <p class="privacy">Your photo stays on your device. Everything is painted right here in the page.</p>
+          </div>
+        </section>
+
+        <div class="artwork" id="artwork" hidden>
+          <canvas id="photoC"></canvas>
+          <canvas id="flowC"></canvas>
+          <canvas id="paintC"></canvas>
+          <canvas id="litC"></canvas>
+          <div class="scanline" id="scanline" hidden></div>
+          <div class="split" id="split" hidden role="slider" tabindex="0" aria-label="Compare painting and photo"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><span class="knob"></span></div>
+          <span class="tag tag-left" id="tagLeft" hidden>Painting</span>
+          <span class="tag tag-right" id="tagRight" hidden>Photo</span>
+        </div>
+
+        <div class="toast" id="toast" role="status" aria-live="polite"></div>
+        <div class="drag-hint" id="dragHint" aria-hidden="true"><span>Drop to paint it</span></div>
+      </div>
+
+      <nav class="toolbar" id="toolbar" hidden aria-label="View">
+        <div class="segmented" role="group" aria-label="View" id="views">
+          <button type="button" data-view="live" aria-pressed="true">Live</button>
+          <button type="button" data-view="painting">Painting</button>
+          <button type="button" data-view="photo">Photo</button>
+          <button type="button" data-view="flow">Flow</button>
+          <button type="button" data-view="compare">Compare</button>
+        </div>
+        <button class="btn" id="zoomBtn" type="button" hidden>
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
+          <span>Zoom in</span> <kbd>Z</kbd></button>
+        <div class="legend" id="legend" hidden><span class="muted">Hue: stroke direction</span><i></i></div>
+      </nav>
+    </main>
+
+    <aside class="side" aria-label="Controls">
+      <h1>Oil Painting Studio</h1>
+      <p class="muted file" id="fileInfo">No photo yet</p>
+      <hr>
+      <ol class="timeline" id="timeline" aria-label="Progress"></ol>
+
+      <div class="lower">
+        <div class="stats">
+          <div class="stat"><span class="muted">Strokes</span><strong id="statStrokes">0</strong></div>
+          <div class="stat"><span class="muted">Time</span><strong id="statTime">0.0 s</strong></div>
+        </div>
+        <div class="label">Speed</div>
+        <div class="segmented" role="group" aria-label="Speed" id="speeds">
+          <button type="button" data-speed="1">1×</button>
+          <button type="button" data-speed="2" aria-pressed="true">2×</button>
+          <button type="button" data-speed="4">4×</button>
+          <button type="button" data-speed="8">8×</button>
+        </div>
+        <div class="actions">
+          <button class="btn primary" id="openBtn" type="button">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m5 17 5-6 3 4 2-2 4 4"/></svg>
+            Open photo</button>
+          <button class="btn" id="pauseBtn" type="button" disabled>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" id="pauseIcon"><path d="M8 5v14M16 5v14"/></svg>
+            <span>Pause</span> <kbd>Space</kbd></button>
+          <button class="btn" id="restartBtn" type="button" disabled>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.1-5"/><path d="M19 4v4h-4"/></svg>
+            Restart <kbd>R</kbd></button>
+          <button class="btn" id="saveBtn" type="button" disabled>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m-4-4 4 4 4-4M5 16v4h14v-4"/></svg>
+            Save PNG <kbd>S</kbd></button>
+        </div>
+        <p class="muted keys">Keyboard: Tab and Enter, Space to pause, 1–5 views, Z zoom, +/− speed.</p>
+        <p class="muted credit">Painted with layered curved brushstrokes (after Hertzmann, SIGGRAPH 98).
+          <a href="https://github.com/dasarivamsikrishna07/python_portrait">Source on GitHub</a></p>
+      </div>
+    </aside>
+  </div>
+  <input type="file" id="fileInput" accept="image/*" hidden>
+  <canvas id="heightC" hidden></canvas>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

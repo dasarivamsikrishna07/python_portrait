@@ -1,0 +1,299 @@
+// Oil Painting Studio (web): drop a photo, watch every stage of the painting live. Nothing is uploaded.
+import { GROUND, LAYERS, Painterly } from "./painterly.js";
+
+const PAD = 26;
+const LONG_SIDE = 1280; // working resolution; Save PNG writes this size
+const STAGES = ["Load photo", "Read the flow", ...LAYERS.map((l) => l[0]), "Light and varnish"];
+const GROUPS = [["Prepare", 0, 2], ["Paint", 2, 2 + LAYERS.length], ["Finish", 2 + LAYERS.length, STAGES.length]];
+const $ = (id) => document.getElementById(id);
+const els = {
+  app: $("app"), head: $("head"), title: $("stageTitle"), sub: $("stageSub"), note: $("stageNote"), segments: $("segments"),
+  viewport: $("viewport"), empty: $("empty"), art: $("artwork"), toast: $("toast"), toolbar: $("toolbar"), legend: $("legend"),
+  photo: $("photoC"), flow: $("flowC"), paint: $("paintC"), lit: $("litC"), height: $("heightC"),
+  scan: $("scanline"), split: $("split"), tagL: $("tagLeft"), tagR: $("tagRight"),
+  file: $("fileInfo"), timeline: $("timeline"), strokes: $("statStrokes"), time: $("statTime"),
+  open: $("openBtn"), choose: $("chooseBtn"), sample: $("sampleBtn"), pause: $("pauseBtn"), restart: $("restartBtn"),
+  save: $("saveBtn"), zoom: $("zoomBtn"), input: $("fileInput"),
+};
+
+const S = { job: null, gen: null, stage: -1, progress: new Array(STAGES.length).fill(0), view: "live", speed: 2,
+  paused: false, done: false, painted: false, started: 0, finished: 0, name: "", source: null, split: 50, zoomed: false,
+  flowReady: false, scanRow: 0 };
+
+// ---------------------------------------------------------------- timeline
+function buildTimeline() {
+  els.timeline.innerHTML = "";
+  els.segments.innerHTML = "";
+  for (const [name, a, b] of GROUPS) {
+    const g = document.createElement("li"); g.className = "group"; g.textContent = name; els.timeline.append(g);
+    for (let i = a; i < b; i++) {
+      const li = document.createElement("li");
+      li.className = "step"; li.dataset.i = i;
+      li.innerHTML = `<span class="dot"></span><span class="name">${STAGES[i]}</span><span class="pct"></span><span class="bar" hidden></span>`;
+      els.timeline.append(li);
+    }
+  }
+  for (let i = 0; i < STAGES.length; i++) els.segments.append(document.createElement("i"));
+}
+
+function setStage(i) {
+  if (S.stage >= 0 && S.stage < STAGES.length) S.progress[S.stage] = 1;
+  S.stage = i;
+}
+const progress = (p) => { if (S.stage >= 0 && S.stage < STAGES.length) S.progress[S.stage] = Math.max(0, Math.min(1, p)); };
+const overall = () => S.progress.reduce((a, b) => a + b, 0) / STAGES.length;
+
+function renderProgress() {
+  const steps = els.timeline.querySelectorAll(".step"), segs = els.segments.children;
+  steps.forEach((li) => {
+    const i = +li.dataset.i, st = !S.job ? "" : i < S.stage ? "done" : i === S.stage ? "active" : "";
+    if (li.dataset.st !== st) { li.className = "step " + st; li.dataset.st = st; li.querySelector(".bar").hidden = st !== "active"; }
+    if (st === "active") {
+      li.style.setProperty("--p", S.progress[i]);
+      li.querySelector(".bar").style.setProperty("--p", S.progress[i]);
+      li.querySelector(".pct").textContent = S.paused ? "paused" : `${Math.round(S.progress[i] * 100)}%`;
+    } else li.querySelector(".pct").textContent = "";
+  });
+  [...segs].forEach((s, i) => { s.className = i < S.stage ? "done" : ""; s.style.setProperty("--p", i < S.stage ? 1 : i === S.stage ? S.progress[i] : 0); });
+  const t = elapsed();
+  els.strokes.textContent = (S.job ? S.job.strokes : 0).toLocaleString("en-US");
+  els.time.textContent = `${t.toFixed(1)} s`;
+  if (S.done) {
+    els.title.textContent = "Finished";
+    els.sub.textContent = `${S.job.strokes.toLocaleString("en-US")} strokes in ${t.toFixed(1)} s`;
+    els.note.textContent = "Z to look closer · S to save";
+  } else if (S.stage >= 0) {
+    els.title.textContent = STAGES[S.stage];
+    els.sub.textContent = `Stage ${S.stage + 1} of ${STAGES.length}`;
+    els.note.textContent = S.paused ? "Paused" : `${Math.round(overall() * 100)}%`;
+  }
+}
+const elapsed = () => (!S.started ? 0 : ((S.finished || performance.now()) - S.started) / 1000);
+
+// ---------------------------------------------------------------- views
+const available = (v) => !!S.job && ({ live: true, photo: true, flow: S.flowReady, painting: S.stage >= 2, compare: S.painted })[v];
+
+function activeView() {
+  if (S.view !== "live" && available(S.view)) return S.view;
+  if (S.stage <= 0) return "photo";
+  if (S.stage === 1) return "flow";
+  return "painting";
+}
+
+function renderView() {
+  const v = activeView();
+  const show = { photo: v === "photo" || v === "compare", flow: v === "flow", paint: v === "painting" || v === "compare" };
+  els.photo.classList.toggle("show", show.photo);
+  els.flow.classList.toggle("show", show.flow);
+  els.paint.classList.toggle("show", show.paint);
+  els.lit.classList.toggle("show", v === "painting" && S.stage === STAGES.length - 1 && !S.painted);
+  els.photo.style.zIndex = v === "compare" ? 3 : 0;
+  els.photo.style.clipPath = v === "compare" ? `inset(0 0 0 ${S.split}%)` : "none";
+  els.split.hidden = els.tagL.hidden = els.tagR.hidden = v !== "compare";
+  els.split.style.left = `${S.split}%`;
+  els.split.setAttribute("aria-valuenow", Math.round(S.split));
+  els.scan.hidden = !(v === "flow" && S.stage === 1 && S.scanRow < S.job.h);
+  if (!els.scan.hidden) els.scan.style.top = `${((PAD + S.scanRow) / (S.job.h + 2 * PAD)) * 100}%`;
+  els.legend.hidden = v !== "flow";
+  for (const b of document.querySelectorAll("#views button")) {
+    b.disabled = !available(b.dataset.view);
+    b.setAttribute("aria-pressed", String(b.dataset.view === S.view));
+  }
+  for (const b of document.querySelectorAll("#speeds button")) b.setAttribute("aria-pressed", String(+b.dataset.speed === S.speed));
+  els.zoom.hidden = !S.done;
+  els.zoom.querySelector("span").textContent = S.zoomed ? "Zoom out" : "Zoom in";
+  els.pause.disabled = !S.gen;
+  els.pause.querySelector("span").textContent = S.paused ? "Resume" : "Pause";
+  $("pauseIcon").innerHTML = S.paused ? '<path d="M8 5l11 7-11 7z" fill="currentColor"/>' : '<path d="M8 5v14M16 5v14"/>';
+  els.restart.disabled = !S.job;
+  els.save.disabled = !S.painted;
+  els.save.classList.toggle("primary", S.painted);
+  els.open.classList.toggle("primary", !S.painted);
+}
+
+function fitArtwork() {
+  if (!S.job) return;
+  const W = S.job.w + 2 * PAD, H = S.job.h + 2 * PAD;
+  const vw = els.viewport.clientWidth, vh = els.viewport.clientHeight;
+  const s = Math.min(vw / W, vh / H);
+  Object.assign(els.art.style, { width: `${W * s}px`, height: `${H * s}px`, left: `${(vw - W * s) / 2}px`, top: `${(vh - H * s) / 2}px` });
+}
+
+let toastTimer = 0;
+function say(text) {
+  els.toast.textContent = text;
+  els.toast.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove("on"), 3400);
+}
+
+// ---------------------------------------------------------------- loading
+async function start(source, name) {
+  let bmp;
+  try {
+    const blob = source instanceof Blob ? source : await (await fetch(source)).blob();
+    bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+  } catch {
+    say("That file isn't an image I can open. Try a JPG, PNG or WebP.");
+    return;
+  }
+  const scale = Math.min(1, LONG_SIDE / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * scale)), h = Math.max(1, Math.round(bmp.height * scale));
+  const small = document.createElement("canvas");
+  small.width = w; small.height = h;
+  const sctx = small.getContext("2d", { willReadFrequently: true });
+  sctx.imageSmoothingQuality = "high";
+  sctx.drawImage(bmp, 0, 0, w, h);
+
+  const W = w + 2 * PAD, H = h + 2 * PAD;
+  for (const c of [els.photo, els.flow, els.paint, els.lit, els.height]) { c.width = W; c.height = H; }
+  const ground = `rgb(${GROUND.map((v) => Math.round(v * 255)).join(",")})`;
+  for (const c of [els.photo, els.flow]) { const x = c.getContext("2d"); x.fillStyle = ground; x.fillRect(0, 0, W, H); }
+  els.photo.getContext("2d").drawImage(small, PAD, PAD);
+
+  Object.assign(S, { job: new Painterly(small, els.paint, els.height, PAD), stage: -1, progress: new Array(STAGES.length).fill(0),
+    view: "live", paused: false, done: false, painted: false, started: performance.now(), finished: 0, name, source,
+    split: 50, zoomed: false, flowReady: false, scanRow: 0 });
+  S.gen = pipeline();
+  els.lit.style.opacity = 0;
+  els.viewport.classList.remove("zoomed"); els.art.style.transform = "";
+  els.empty.hidden = true; els.art.hidden = false; els.head.hidden = false; els.toolbar.hidden = false;
+  els.file.textContent = `${name} · ${bmp.width}×${bmp.height}`;
+  document.title = `${name} · Oil Painting Studio`;
+  fitArtwork();
+  els.art.animate([{ transform: "scale(.94)", opacity: 0 }, { transform: "scale(1)", opacity: 1 }],
+    { duration: 450, easing: "cubic-bezier(.2,1.4,.4,1)" });
+}
+
+function* pipeline() {
+  const job = S.job;
+  setStage(0);
+  for (let i = 0; i < 40; i++) { progress(i / 39); yield; }
+
+  // the flow field, revealed row by row
+  setStage(1);
+  yield; // let the stage name show before the analysis
+  const vis = yield* job.analyse();
+  S.flowReady = true;
+  const fctx = els.flow.getContext("2d");
+  for (let f = 1, done = 0; f <= 50; f++) {
+    S.scanRow = Math.round(job.h * (1 - Math.pow(1 - f / 50, 3)));
+    fctx.putImageData(vis, PAD, PAD, 0, done, job.w, S.scanRow - done);
+    done = S.scanRow;
+    progress(f / 50);
+    yield;
+  }
+
+  // layer by layer, coarse to fine
+  for (let li = 0; li < LAYERS.length; li++) {
+    setStage(2 + li);
+    const plan = yield* job.plan(li), [, , , perFrame, maxSteps, thickness] = LAYERS[li];
+    let i = 0;
+    while (i < plan.starts.length) {
+      if (S.paused) { yield; continue; }
+      const t0 = performance.now(), budget = Math.min(16, 8 + S.speed), n = perFrame * S.speed;
+      for (let k = 0; k < n && i < plan.starts.length && performance.now() - t0 < budget; k++) job.stroke(plan.starts[i++], plan, maxSteps, thickness);
+      progress(i / plan.starts.length);
+      yield;
+    }
+  }
+
+  // light and varnish: the relief catches the light
+  setStage(STAGES.length - 1);
+  yield;
+  const lit = yield* job.lit();
+  els.lit.getContext("2d").putImageData(lit, 0, 0);
+  els.lit.style.opacity = 0;
+  yield;
+  els.lit.style.opacity = 1;
+  for (let f = 1; f <= 55; f++) { progress(f / 55); yield; }
+  els.paint.getContext("2d").putImageData(lit, 0, 0);
+  setStage(STAGES.length);
+  S.painted = S.done = true;
+  S.finished = performance.now();
+  say("Finished. Press S to save it.");
+}
+
+function tick() {
+  if (S.gen) {
+    const holding = S.paused && S.stage < 2;
+    if (!holding && S.gen.next().done) S.gen = null;
+  }
+  if (S.job) { renderProgress(); renderView(); }
+  requestAnimationFrame(tick);
+}
+
+// ---------------------------------------------------------------- actions
+function openPicker() { els.input.value = ""; els.input.click(); }
+function togglePause() { if (S.gen) { S.paused = !S.paused; say(S.paused ? "Paused. Press Space to carry on." : "Painting again"); } }
+function restart() { if (S.source) start(S.source, S.name); }
+function setView(v) { if (available(v)) S.view = v; }
+function setSpeed(s) { S.speed = s; }
+function toggleZoom() {
+  if (!S.done) return;
+  S.zoomed = !S.zoomed;
+  els.viewport.classList.toggle("zoomed", S.zoomed);
+  els.art.style.transform = S.zoomed ? "scale(2.2)" : "";
+}
+function save() {
+  if (!S.painted) { say("The painting can be saved once it's finished"); return; }
+  els.paint.toBlob((blob) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${S.name.replace(/\.[^.]+$/, "")}_painted.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    say(`Saved ${a.download} (${els.paint.width}×${els.paint.height})`);
+  }, "image/png");
+}
+
+els.open.onclick = els.choose.onclick = openPicker;
+els.sample.onclick = () => start("sample.jpg", "sample.jpg");
+els.input.onchange = () => { const f = els.input.files[0]; if (f) start(f, f.name); };
+els.pause.onclick = togglePause;
+els.restart.onclick = restart;
+els.save.onclick = save;
+els.zoom.onclick = toggleZoom;
+document.querySelectorAll("#views button").forEach((b) => (b.onclick = () => setView(b.dataset.view)));
+document.querySelectorAll("#speeds button").forEach((b) => (b.onclick = () => setSpeed(+b.dataset.speed)));
+
+// compare split and zoom both follow the pointer over the picture
+els.art.addEventListener("pointermove", (e) => {
+  const r = els.art.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width) * 100, y = ((e.clientY - r.top) / r.height) * 100;
+  if (activeView() === "compare") S.split = Math.max(0, Math.min(100, x));
+  if (S.zoomed) els.art.style.transformOrigin = `${x}% ${y}%`;
+});
+els.split.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { S.split = Math.max(0, Math.min(100, S.split + (e.key === "ArrowLeft" ? -5 : 5))); e.preventDefault(); }
+});
+
+// drag and drop anywhere in the window
+let dragDepth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; els.app.classList.add("dragging"); });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; els.app.classList.remove("dragging"); } });
+addEventListener("drop", (e) => {
+  e.preventDefault(); dragDepth = 0; els.app.classList.remove("dragging");
+  const f = e.dataTransfer.files[0];
+  if (f) start(f, f.name);
+});
+
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase(); // Space always pauses here; Enter presses the focused button
+  if (k === "o") openPicker();
+  else if (k === " ") { e.preventDefault(); togglePause(); }
+  else if (k === "r") restart();
+  else if (k === "s") save();
+  else if (k === "z") toggleZoom();
+  else if ("12345".includes(k) && k) setView(["live", "painting", "photo", "flow", "compare"][+k - 1]);
+  else if (k === "+" || k === "=") setSpeed([1, 2, 4, 8][Math.min(3, [1, 2, 4, 8].indexOf(S.speed) + 1)]);
+  else if (k === "-") setSpeed([1, 2, 4, 8][Math.max(0, [1, 2, 4, 8].indexOf(S.speed) - 1)]);
+});
+
+addEventListener("keyup", (e) => { if (e.key === " ") e.preventDefault(); }, true);
+new ResizeObserver(fitArtwork).observe(els.viewport);
+buildTimeline();
+renderProgress();
+requestAnimationFrame(tick);

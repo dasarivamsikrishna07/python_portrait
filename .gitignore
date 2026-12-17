@@ -1,0 +1,9 @@
+﻿node_modules/
+.DS_Store
+
+# Python
+__pycache__/
+.venv/
+
+# Paintings saved next to a photo by the studio (S key / --export)
+*_painted.png
