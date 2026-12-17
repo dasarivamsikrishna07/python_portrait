@@ -33,10 +33,11 @@ button { font: inherit; color: inherit; }
 .segments i.done::after { background: #a77a46; }
 
 .viewport { position: relative; flex: 1; min-height: 0; margin: 14px 24px; }
-.artwork { position: absolute; box-shadow: 0 14px 40px rgba(0, 0, 0, .55); transform-origin: 50% 50%; transition: transform .45s cubic-bezier(.2, .8, .2, 1); }
-.viewport.zoomed { overflow: hidden; border-radius: 4px; }
-.artwork canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; visibility: hidden; }
-.artwork canvas.show { visibility: visible; }
+.frame { position: absolute; margin: 0; overflow: hidden; border-radius: 3px; box-shadow: 0 14px 40px rgba(0, 0, 0, .55); }
+.frame .inner { position: absolute; inset: 0; transform-origin: 50% 50%; transition: transform .45s cubic-bezier(.2, .8, .2, 1); }
+.frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; visibility: hidden; }
+.frame canvas.show { visibility: visible; }
+.frame .tag { z-index: 4; }
 #litC { transition: opacity .9s ease-out; }
 .scanline { position: absolute; left: 0; right: 0; height: 2px; background: var(--accent-hi); box-shadow: 0 0 14px 4px rgba(226, 166, 90, .45); pointer-events: none; }
 .split { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); cursor: ew-resize; outline: none; }

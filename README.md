@@ -29,7 +29,7 @@ The method follows Aaron Hertzmann's *Painterly Rendering with Curved Brush Stro
 | | |
 |---|---|
 | ![A painting made by the engine](docs/painting.jpg) | ![The desktop studio](docs/desktop.jpg) |
-| A full-size painting (`--export`) | The desktop studio |
+| A painting made in the web app | The desktop studio |
 
 ## Web version
 
@@ -42,8 +42,13 @@ python -m http.server 8000
 # open http://localhost:8000
 ```
 
-Views: **Live** (follows the process), **Painting**, **Photo**, **Flow** (hue shows stroke direction) and
-**Compare** (move the pointer to slide between photo and painting). Speed 1×–8×. Pictures are painted at up to
+Views: **Side by side** (the default: your photo on the left, the painting forming live on the right; on a
+phone they stack), **Painting**, **Photo**, **Flow** (hue shows stroke direction) and **Compare** (move the pointer
+to slide between photo and painting). **Z** zooms both pictures together, following the pointer.
+
+Before painting, the web engine gives the photo a painter's tonal push (a little local contrast and vibrance), the two
+finest brushes concentrate on outlines, the paint layer gets a light sharpen, and the painting fills the photo's
+rectangle exactly with clean edges. Speed 1×–8×. Pictures are painted at up to
 1280 px on the long side; **Save PNG** downloads that.
 
 ## Desktop studio
@@ -68,7 +73,7 @@ OpenCV 5 removed the Haar face detectors, hence the `<5` pin.
 | `Space` | Pause or resume |
 | `R` | Paint the same photo again |
 | `S` | Save the finished painting |
-| `1`–`5` | Live, Painting, Photo, Flow, Compare |
+| `1`–`5` | Side by side, Painting, Photo, Flow, Compare (web) |
 | `Z` | Look closer (when finished) |
 | `+` / `-` | Speed |
 | `Tab`, `Enter` | Move between and press controls |

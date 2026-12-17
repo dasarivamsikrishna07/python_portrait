@@ -1,7 +1,7 @@
 // Oil Painting Studio (web): drop a photo, watch every stage of the painting live. Nothing is uploaded.
 import { GROUND, LAYERS, Painterly } from "./painterly.js";
 
-const PAD = 26;
+const PAD = 0; // the painting fills the photo's rectangle exactly: clean, straight edges
 const LONG_SIDE = 1280; // working resolution; Save PNG writes this size
 const STAGES = ["Load photo", "Read the flow", ...LAYERS.map((l) => l[0]), "Light and varnish"];
 const GROUPS = [["Prepare", 0, 2], ["Paint", 2, 2 + LAYERS.length], ["Finish", 2 + LAYERS.length, STAGES.length]];
@@ -14,11 +14,12 @@ const els = {
   file: $("fileInfo"), timeline: $("timeline"), strokes: $("statStrokes"), time: $("statTime"),
   open: $("openBtn"), choose: $("chooseBtn"), sample: $("sampleBtn"), pause: $("pauseBtn"), restart: $("restartBtn"),
   save: $("saveBtn"), zoom: $("zoomBtn"), input: $("fileInput"),
+  side: $("sideFrame"), sideC: $("sideC"), sideInner: $("sideInner"), artInner: $("artInner"), artTag: $("artTag"),
 };
 
-const S = { job: null, gen: null, stage: -1, progress: new Array(STAGES.length).fill(0), view: "live", speed: 2,
+const S = { job: null, gen: null, stage: -1, progress: new Array(STAGES.length).fill(0), view: "side", speed: 2,
   paused: false, done: false, painted: false, started: 0, finished: 0, name: "", source: null, split: 50, zoomed: false,
-  flowReady: false, scanRow: 0 };
+  flowReady: false, scanRow: 0, layout: "" };
 
 // ---------------------------------------------------------------- timeline
 function buildTimeline() {
@@ -71,30 +72,34 @@ function renderProgress() {
 const elapsed = () => (!S.started ? 0 : ((S.finished || performance.now()) - S.started) / 1000);
 
 // ---------------------------------------------------------------- views
-const available = (v) => !!S.job && ({ live: true, photo: true, flow: S.flowReady, painting: S.stage >= 2, compare: S.painted })[v];
+const available = (v) => !!S.job && ({ side: true, photo: true, flow: S.flowReady, painting: S.stage >= 2, compare: S.painted })[v];
 
+// Side by side: the photo on the left, the live stage on the right (blank canvas, flow, then the painting)
 function activeView() {
-  if (S.view !== "live" && available(S.view)) return S.view;
-  if (S.stage <= 0) return "photo";
-  if (S.stage === 1) return "flow";
-  return "painting";
+  if (available(S.view)) return S.view;
+  return "side";
 }
 
 function renderView() {
-  const v = activeView();
-  const show = { photo: v === "photo" || v === "compare", flow: v === "flow", paint: v === "painting" || v === "compare" };
+  const v = activeView(), side = v === "side";
+  const right = side ? (S.stage === 1 ? "flow" : "painting") : v;
+  const show = { photo: right === "photo" || right === "compare", flow: right === "flow", paint: right === "painting" || right === "compare" };
+  if (S.layout !== (side ? "side" : "one")) { S.layout = side ? "side" : "one"; fitArtwork(); }
+  els.side.hidden = !side;
+  els.artTag.hidden = !side;
+  els.artTag.textContent = right === "flow" ? "Flow" : S.stage < 2 ? "Canvas" : S.done ? "Painting" : "Painting live";
   els.photo.classList.toggle("show", show.photo);
   els.flow.classList.toggle("show", show.flow);
   els.paint.classList.toggle("show", show.paint);
-  els.lit.classList.toggle("show", v === "painting" && S.stage === STAGES.length - 1 && !S.painted);
+  els.lit.classList.toggle("show", right === "painting" && S.stage === STAGES.length - 1 && !S.painted);
   els.photo.style.zIndex = v === "compare" ? 3 : 0;
   els.photo.style.clipPath = v === "compare" ? `inset(0 0 0 ${S.split}%)` : "none";
   els.split.hidden = els.tagL.hidden = els.tagR.hidden = v !== "compare";
   els.split.style.left = `${S.split}%`;
   els.split.setAttribute("aria-valuenow", Math.round(S.split));
-  els.scan.hidden = !(v === "flow" && S.stage === 1 && S.scanRow < S.job.h);
+  els.scan.hidden = !(right === "flow" && S.stage === 1 && S.scanRow < S.job.h);
   if (!els.scan.hidden) els.scan.style.top = `${((PAD + S.scanRow) / (S.job.h + 2 * PAD)) * 100}%`;
-  els.legend.hidden = v !== "flow";
+  els.legend.hidden = right !== "flow";
   for (const b of document.querySelectorAll("#views button")) {
     b.disabled = !available(b.dataset.view);
     b.setAttribute("aria-pressed", String(b.dataset.view === S.view));
@@ -111,12 +116,28 @@ function renderView() {
   els.open.classList.toggle("primary", !S.painted);
 }
 
+function place(el, x, y, w, h) { Object.assign(el.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` }); }
+
+// One picture centred, or two side by side; on a tall screen the pair stacks, whichever shows them larger
 function fitArtwork() {
   if (!S.job) return;
-  const W = S.job.w + 2 * PAD, H = S.job.h + 2 * PAD;
+  const W = S.job.w + 2 * PAD, H = S.job.h + 2 * PAD, gap = 16;
   const vw = els.viewport.clientWidth, vh = els.viewport.clientHeight;
-  const s = Math.min(vw / W, vh / H);
-  Object.assign(els.art.style, { width: `${W * s}px`, height: `${H * s}px`, left: `${(vw - W * s) / 2}px`, top: `${(vh - H * s) / 2}px` });
+  if (S.layout !== "side") {
+    const s = Math.min(vw / W, vh / H);
+    place(els.art, (vw - W * s) / 2, (vh - H * s) / 2, W * s, H * s);
+    return;
+  }
+  const across = Math.min((vw - gap) / (2 * W), vh / H), stacked = Math.min(vw / W, (vh - gap) / (2 * H));
+  const sideways = vw >= 700 || across >= stacked; // left and right, except on a phone
+  const s = sideways ? across : stacked, w = W * s, h = H * s;
+  if (sideways) {
+    const x = (vw - 2 * w - gap) / 2, y = (vh - h) / 2;
+    place(els.side, x, y, w, h); place(els.art, x + w + gap, y, w, h);
+  } else {
+    const x = (vw - w) / 2, y = (vh - 2 * h - gap) / 2;
+    place(els.side, x, y, w, h); place(els.art, x, y + h + gap, w, h);
+  }
 }
 
 let toastTimer = 0;
@@ -146,21 +167,22 @@ async function start(source, name) {
   sctx.drawImage(bmp, 0, 0, w, h);
 
   const W = w + 2 * PAD, H = h + 2 * PAD;
-  for (const c of [els.photo, els.flow, els.paint, els.lit, els.height]) { c.width = W; c.height = H; }
+  for (const c of [els.photo, els.flow, els.paint, els.lit, els.height, els.sideC]) { c.width = W; c.height = H; }
   const ground = `rgb(${GROUND.map((v) => Math.round(v * 255)).join(",")})`;
-  for (const c of [els.photo, els.flow]) { const x = c.getContext("2d"); x.fillStyle = ground; x.fillRect(0, 0, W, H); }
+  for (const c of [els.photo, els.flow, els.sideC]) { const x = c.getContext("2d"); x.fillStyle = ground; x.fillRect(0, 0, W, H); }
   els.photo.getContext("2d").drawImage(small, PAD, PAD);
+  els.sideC.getContext("2d").drawImage(small, PAD, PAD);
 
   Object.assign(S, { job: new Painterly(small, els.paint, els.height, PAD), stage: -1, progress: new Array(STAGES.length).fill(0),
-    view: "live", paused: false, done: false, painted: false, started: performance.now(), finished: 0, name, source,
+    view: "side", layout: "", paused: false, done: false, painted: false, started: performance.now(), finished: 0, name, source,
     split: 50, zoomed: false, flowReady: false, scanRow: 0 });
   S.gen = pipeline();
   els.lit.style.opacity = 0;
-  els.viewport.classList.remove("zoomed"); els.art.style.transform = "";
+  els.artInner.style.transform = els.sideInner.style.transform = "";
   els.empty.hidden = true; els.art.hidden = false; els.head.hidden = false; els.toolbar.hidden = false;
   els.file.textContent = `${name} · ${bmp.width}×${bmp.height}`;
   document.title = `${name} · Oil Painting Studio`;
-  fitArtwork();
+  renderView();
   els.art.animate([{ transform: "scale(.94)", opacity: 0 }, { transform: "scale(1)", opacity: 1 }],
     { duration: 450, easing: "cubic-bezier(.2,1.4,.4,1)" });
 }
@@ -232,8 +254,8 @@ function setSpeed(s) { S.speed = s; }
 function toggleZoom() {
   if (!S.done) return;
   S.zoomed = !S.zoomed;
-  els.viewport.classList.toggle("zoomed", S.zoomed);
-  els.art.style.transform = S.zoomed ? "scale(2.2)" : "";
+  // both pictures zoom together and follow the same point, so detail can be compared side by side
+  els.artInner.style.transform = els.sideInner.style.transform = S.zoomed ? "scale(2.4)" : "";
 }
 function save() {
   if (!S.painted) { say("The painting can be saved once it's finished"); return; }
@@ -257,12 +279,12 @@ els.zoom.onclick = toggleZoom;
 document.querySelectorAll("#views button").forEach((b) => (b.onclick = () => setView(b.dataset.view)));
 document.querySelectorAll("#speeds button").forEach((b) => (b.onclick = () => setSpeed(+b.dataset.speed)));
 
-// compare split and zoom both follow the pointer over the picture
-els.art.addEventListener("pointermove", (e) => {
-  const r = els.art.getBoundingClientRect();
+// compare split and zoom both follow the pointer over either picture
+for (const frame of [els.art, els.side]) frame.addEventListener("pointermove", (e) => {
+  const r = frame.getBoundingClientRect();
   const x = ((e.clientX - r.left) / r.width) * 100, y = ((e.clientY - r.top) / r.height) * 100;
-  if (activeView() === "compare") S.split = Math.max(0, Math.min(100, x));
-  if (S.zoomed) els.art.style.transformOrigin = `${x}% ${y}%`;
+  if (frame === els.art && activeView() === "compare") S.split = Math.max(0, Math.min(100, x));
+  if (S.zoomed) els.artInner.style.transformOrigin = els.sideInner.style.transformOrigin = `${x}% ${y}%`;
 });
 els.split.addEventListener("keydown", (e) => {
   if (e.key === "ArrowLeft" || e.key === "ArrowRight") { S.split = Math.max(0, Math.min(100, S.split + (e.key === "ArrowLeft" ? -5 : 5))); e.preventDefault(); }
@@ -287,7 +309,7 @@ addEventListener("keydown", (e) => {
   else if (k === "r") restart();
   else if (k === "s") save();
   else if (k === "z") toggleZoom();
-  else if ("12345".includes(k) && k) setView(["live", "painting", "photo", "flow", "compare"][+k - 1]);
+  else if ("12345".includes(k) && k) setView(["side", "painting", "photo", "flow", "compare"][+k - 1]);
   else if (k === "+" || k === "=") setSpeed([1, 2, 4, 8][Math.min(3, [1, 2, 4, 8].indexOf(S.speed) + 1)]);
   else if (k === "-") setSpeed([1, 2, 4, 8][Math.max(0, [1, 2, 4, 8].indexOf(S.speed) - 1)]);
 });

@@ -103,6 +103,7 @@ export class Painterly {
     const n = this.w * this.h;
     this.src = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) this.src[c][i] = px[i * 4 + c] / 255;
+    this.enhance();
     this.portrait = this.h > this.w * 1.05; // upright pictures are usually people; wide ones scenes
     this.strokes = 0;
 
@@ -122,6 +123,29 @@ export class Painterly {
     this.paint.putImageData(g, 0, 0);
     this.height.fillStyle = "#000";
     this.height.fillRect(0, 0, W, H);
+  }
+
+  // A painter doesn't copy the photo's tones: they push the light and dark masses apart and warm up dull
+  // colour. Local contrast ("clarity") from a wide blur, a little global S-curve, and vibrance that lifts
+  // muted colours more than already-saturated ones. The brush then paints toward this, not the raw photo.
+  enhance() {
+    const { w, h } = this, n = w * h, [r, g, b] = this.src;
+    const L = new Float32Array(n);
+    for (let i = 0; i < n; i++) L[i] = 0.299 * r[i] + 0.587 * g[i] + 0.114 * b[i];
+    const wide = blur(L, w, h, Math.max(6, 22 * this.k));
+    for (let i = 0; i < n; i++) {
+      let l = L[i] + 0.16 * (L[i] - wide[i]);                       // clarity
+      l = l + 0.25 * l * (1 - l) * (2 * l - 1);               // gentle S-curve
+      l = clamp(l, 0, 1);
+      const dl = l - L[i];
+      const cr = r[i] + dl, cg = g[i] + dl, cb = b[i] + dl;
+      const mx = Math.max(cr, cg, cb), mn = Math.min(cr, cg, cb);
+      const sat = mx > 1e-4 ? (mx - mn) / mx : 0;
+      const boost = 1 + 0.14 * (1 - sat);                            // vibrance
+      r[i] = clamp(l + (cr - l) * boost, 0, 1);
+      g[i] = clamp(l + (cg - l) * boost, 0, 1);
+      b[i] = clamp(l + (cb - l) * boost, 0, 1);
+    }
   }
 
   gauss() { // Box-Muller
@@ -149,6 +173,8 @@ export class Painterly {
     this.strength = new Float32Array(n);
     for (let i = 0; i < n; i++) this.strength[i] = Math.sqrt(Math.max(0, fxx[i] + fyy[i]));
     const p90 = percentile(this.strength, 90) + 1e-6, p98 = percentile(this.strength, 98) + 1e-6;
+    this.edge = new Float32Array(n); // 0 in flat areas, 1 on the strongest outlines
+    for (let i = 0; i < n; i++) this.edge[i] = clamp(this.strength[i] / p90 - 0.15, 0, 1);
     let wander = new Float32Array(n);
     for (let i = 0; i < n; i++) wander[i] = this.gauss();
     wander = blur(wander, w, h, 30 * k);
@@ -194,14 +220,19 @@ export class Painterly {
     }
     const g = Math.max(2, Math.ceil(R));
     const limit = thresh * (layer === LAYERS.length - 1 ? 1.25 : 1);
+    // the two finest brushes work harder along outlines (ridges, tree edges, shorelines), so the drawing
+    // stays crisp while flat areas keep their loose, broad strokes
+    const sharpen = layer >= LAYERS.length - 2 ? 0.55 : 0;
     const starts = [];
-    for (let cy = 0; cy + g <= h; cy += g) for (let cx = 0; cx + g <= w; cx += g) {
-      let sum = 0, best = -1, bi = 0;
-      for (let y = cy; y < cy + g; y++) for (let x = cx; x < cx + g; x++) {
-        const d = diff[y * w + x]; sum += d;
+    for (let cy = 0; cy < h; cy += g) for (let cx = 0; cx < w; cx += g) { // edge cells included, even when partial
+      const y1 = Math.min(h, cy + g), x1 = Math.min(w, cx + g);
+      let sum = 0, esum = 0, best = -1, bi = 0;
+      for (let y = cy; y < y1; y++) for (let x = cx; x < x1; x++) {
+        const d = diff[y * w + x]; sum += d; esum += this.edge[y * w + x];
         if (d > best) { best = d; bi = y * w + x; }
       }
-      if (sum / (g * g) > limit) starts.push(bi);
+      const cnt = (y1 - cy) * (x1 - cx);
+      if (sum / cnt > limit * (1 - sharpen * (esum / cnt))) starts.push(bi);
     }
     for (let i = starts.length - 1; i > 0; i--) { // shuffle
       const j = Math.floor(this.rand() * (i + 1)); [starts[i], starts[j]] = [starts[j], starts[i]];
@@ -288,16 +319,30 @@ export class Painterly {
     for (let i = 0; i < n; i++) hgt[i] += 0.06 * this.weave[i];
     const [gx, gy] = sobel(hgt, W, Ht);
     yield;
+    // a light unsharp mask on the paint layer: crisp stroke edges, like fresh paint, without halos
+    const c = cd.data, col = [0, 1, 2].map((ch) => { const a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = c[i * 4 + ch]; return a; });
+    for (let ch = 0; ch < 3; ch++) {
+      const soft = blur(col[ch], W, Ht, 0.8);
+      for (let i = 0; i < n; i++) c[i * 4 + ch] = clamp(col[ch][i] + 0.3 * (col[ch][i] - soft[i]), 0, 255);
+      yield;
+    }
     const [lx, ly, lz] = LIGHT, hv = norm3([lx, ly, lz + 1]);
-    const out = new ImageData(W, Ht), o = out.data, c = cd.data;
+    const out = new ImageData(W, Ht), o = out.data;
+    // relief shading must not darken the picture overall: measure its average and take it back out
+    let mean = 0;
     for (let i = 0; i < n; i++) {
       const nx = (-gx[i] / 8) * bump, ny = (-gy[i] / 8) * bump, inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
-      const shade = 1 + ((nx * lx + ny * ly + lz) * inv - lz) * 1.5;
+      mean += (nx * lx + ny * ly + lz) * inv;
+    }
+    mean /= n;
+    for (let i = 0; i < n; i++) {
+      const nx = (-gx[i] / 8) * bump, ny = (-gy[i] / 8) * bump, inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const shade = 1 + ((nx * lx + ny * ly + lz) * inv - mean) * 1.5;
       const spec = Math.pow(clamp((nx * hv[0] + ny * hv[1] + hv[2]) * inv, 0, 1), 70) * 0.16;
       const tint = [1.01, 1.0, 0.98], sheen = [1.0, 0.97, 0.9];
       for (let ch = 0; ch < 3; ch++) {
         const v = clamp((c[i * 4 + ch] / 255) * shade + spec * sheen[ch], 0, 1);
-        o[i * 4 + ch] = clamp(Math.pow(v, 1.04) * tint[ch], 0, 1) * 255;
+        o[i * 4 + ch] = clamp(v * tint[ch], 0, 1) * 255;
       }
       o[i * 4 + 3] = 255;
     }

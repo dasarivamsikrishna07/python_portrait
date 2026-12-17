@@ -45,12 +45,19 @@
           </div>
         </section>
 
-        <div class="artwork" id="artwork" hidden>
-          <canvas id="photoC"></canvas>
-          <canvas id="flowC"></canvas>
-          <canvas id="paintC"></canvas>
-          <canvas id="litC"></canvas>
-          <div class="scanline" id="scanline" hidden></div>
+        <figure class="frame" id="sideFrame" hidden>
+          <div class="inner" id="sideInner"><canvas id="sideC" class="show"></canvas></div>
+          <span class="tag tag-left">Photo</span>
+        </figure>
+        <div class="artwork frame" id="artwork" hidden>
+          <div class="inner" id="artInner">
+            <canvas id="photoC"></canvas>
+            <canvas id="flowC"></canvas>
+            <canvas id="paintC"></canvas>
+            <canvas id="litC"></canvas>
+            <div class="scanline" id="scanline" hidden></div>
+          </div>
+          <span class="tag tag-left" id="artTag" hidden>Painting</span>
           <div class="split" id="split" hidden role="slider" tabindex="0" aria-label="Compare painting and photo"
                aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><span class="knob"></span></div>
           <span class="tag tag-left" id="tagLeft" hidden>Painting</span>
@@ -63,7 +70,7 @@
 
       <nav class="toolbar" id="toolbar" hidden aria-label="View">
         <div class="segmented" role="group" aria-label="View" id="views">
-          <button type="button" data-view="live" aria-pressed="true">Live</button>
+          <button type="button" data-view="side" aria-pressed="true">Side by side</button>
           <button type="button" data-view="painting">Painting</button>
           <button type="button" data-view="photo">Photo</button>
           <button type="button" data-view="flow">Flow</button>
