@@ -49,7 +49,8 @@ GROUND_RGB = tuple(int(v * 255) for v in GROUND)   # the toned canvas the stroke
 R_PANEL, R_BUTTON = 18, 10
 
 MARGIN = 20
-PAD = 26                           # canvas border around the photo, so edge strokes can spill out
+PAD = 0                            # the painting fills the photo's rectangle exactly: clean, straight edges
+SIDE_GAP = 16
 HEADER_H, TOOLBAR_H = 70, 74
 ZOOM_TO = 2.15
 SPEEDS = (1, 2, 4, 8)
@@ -57,7 +58,7 @@ EXPORT_LONG_SIDE = 1600
 STAGE_NAMES = ("Load photo", "Find the subject", "Read the flow") + tuple(l[0] for l in LAYERS) + \
               ("Light and varnish",)
 STAGE_GROUPS = (("Prepare", 0, 3), ("Paint", 3, 3 + len(LAYERS)), ("Finish", 3 + len(LAYERS), len(STAGE_NAMES)))
-VIEWS = (("live", "Live"), ("painting", "Painting"), ("photo", "Photo"), ("edges", "Flow"), ("compare", "Compare"))
+VIEWS = (("side", "Side by side"), ("painting", "Painting"), ("photo", "Photo"), ("edges", "Flow"), ("compare", "Compare"))
 
 
 # ---------------------------------------------------------------- small helpers
@@ -342,7 +343,7 @@ class Studio:
         self.f_label = font(14, "semibold")
         self.f_key = font(13, "semibold")
 
-        self.view = "live"
+        self.view = "side"
         self.speed = 2
         self.paused = False
         self.toast = None                   # (text, started_at)
@@ -408,7 +409,7 @@ class Studio:
     def available(self, v):
         if not self.job:
             return False
-        return {"live": True, "photo": self.photo_surf is not None, "edges": self.edge_surf is not None,
+        return {"side": True, "photo": self.photo_surf is not None, "edges": self.edge_surf is not None,
                 "painting": self.painting is not None, "compare": self.job.painted}.get(v, False)
 
     def set_view(self, v):
@@ -491,7 +492,7 @@ class Studio:
         self.reset_state()
         self.path = path
         self.paused = False
-        self.view = "live"
+        self.view = "side"
         a = self.art_rect
         self.job = PaintJob(img, (a.w - 2 * PAD, a.h - 2 * PAD))
         self.task = self.pipeline()
@@ -560,13 +561,14 @@ class Studio:
 
     def board(self, kind):
         """The photo or edge map placed on bare canvas, the same size as the painting, so views line up."""
-        src = self.photo_surf if kind == "photo" else self.edge_surf
+        src = {"photo": self.photo_surf, "edges": self.edge_surf}.get(kind)
         key = (kind, id(src), self.scan_row if kind == "edges" else 0)
         if self.boards.get(kind, (None,))[0] != key:
             w, h = self.photo_surf.get_size()
             b = pygame.Surface((w + 2 * PAD, h + 2 * PAD))
             b.fill(GROUND_RGB)
-            b.blit(src, (PAD, PAD))
+            if src is not None:                         # "blank" is the bare toned canvas
+                b.blit(src, (PAD, PAD))
             self.boards[kind] = (key, b)
         return self.boards[kind][1]
 
@@ -579,8 +581,12 @@ class Studio:
 
     # ------------------------------------------------------------ the canvas
     def active_view(self):
-        if self.view != "live" and self.available(self.view):
+        if self.view != "side" and self.available(self.view):
             return self.view
+        return "side"
+
+    def live_view(self):
+        """What the right-hand picture shows in Side by side: the stage that is running now."""
         if self.stage <= 0:
             return "photo"
         if self.stage == 1:
@@ -598,12 +604,47 @@ class Studio:
             self.draw_empty()
             return
         v = self.active_view()
-        mouse = pygame.mouse.get_pos()
         size = self.painting.get_size() if self.painting else (self.photo_surf.get_width() + 2 * PAD,
                                                                self.photo_surf.get_height() + 2 * PAD)
-        if v == "photo":
+        if v != "side":
+            self.draw_view(v, size)
+            return
+        # Side by side: the photo on the left, the stage that is running on the right. Both follow Z zoom.
+        full = self.art_rect
+        sw, sh = size
+        across = min((full.w - SIDE_GAP) / (2 * sw), full.h / sh)
+        stacked = min(full.w / sw, (full.h - SIDE_GAP) / (2 * sh))
+        if full.w >= 700 or across >= stacked:
+            hw = (full.w - SIDE_GAP) // 2
+            left, right = pygame.Rect(full.x, full.y, hw, full.h), pygame.Rect(full.right - hw, full.y, hw, full.h)
+        else:
+            hh = (full.h - SIDE_GAP) // 2
+            left, right = pygame.Rect(full.x, full.y, full.w, hh), pygame.Rect(full.x, full.bottom - hh, full.w, hh)
+        live = self.live_view()
+        if live == "photo":
+            live = "blank"
+        try:
+            self.art_rect = left
+            b = self.blit_mapped(self.board("photo"), self.mapping(size, self.gaze_focus(), self.zoom))
+            self.chip("Photo", (b.x + 14, b.y + 14))
+            self.art_rect = right
+            b = self.draw_view(live, size)
+            if b is not None:
+                label = {"blank": "Canvas", "eyes": "Looking for a face", "edges": "Flow"}.get(
+                    live, "Painting" if self.done else "Painting live")
+                self.chip(label, (b.x + 14, b.y + 14))
+        finally:
+            self.art_rect = full
+
+    def draw_view(self, v, size):
+        """Draw one view into self.art_rect; returns the picture's bounds on screen."""
+        mouse = pygame.mouse.get_pos()
+        bounds = None
+        if v == "blank":
+            bounds = self.blit_mapped(self.board("blank"), self.mapping(size))
+        elif v == "photo":
             k = 0.94 + 0.06 * ease_out_back(self.photo_pop) if self.photo_pop < 1.0 else 1.0
-            self.blit_mapped(self.board("photo"), self.mapping(size, zoom=k), shadow=self.photo_pop >= 1.0)
+            bounds = self.blit_mapped(self.board("photo"), self.mapping(size, zoom=k), shadow=self.photo_pop >= 1.0)
         elif v == "edges":
             m = self.mapping(size)
             bounds = self.blit_mapped(self.board("edges"), m)
@@ -667,10 +708,11 @@ class Studio:
             self.chip("Photo", (bounds.right - 14 - t, bounds.y + 14))
         else:
             if not self.painting:
-                return
+                return None
             focus = self.gaze_focus()
             m = self.mapping(self.painting.get_size(), focus, self.zoom)
-            self.blit_mapped(self.painting, m)
+            bounds = self.blit_mapped(self.painting, m)
+        return bounds
 
     def chip(self, text, pos, center=False):
         t = self.f_small.render(text, True, TEXT)
@@ -726,7 +768,7 @@ class Studio:
         for b in views:
             b.enabled = self.available(b.value)
         zoom_w = 132 if self.done else 0
-        seg_w = min(104, (cr.w - 48 - zoom_w - (12 if zoom_w else 0)) // len(views))
+        seg_w = min(124, (cr.w - 48 - zoom_w - (12 if zoom_w else 0)) // len(views))
         total = seg_w * len(views) + 8 + (12 + zoom_w if zoom_w else 0)
         x = cr.centerx - total // 2
         y = cr.bottom - TOOLBAR_H + 16

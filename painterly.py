@@ -11,7 +11,9 @@ On top of that:
   * a height map records how thick the paint is, and at the end it is lit like impasto, over a faint
     canvas weave, with a soft varnish highlight;
   * the canvas starts toned with a warm ground (an imprimatura), so any gap reads as underpainting;
-  * the finest brush is kept for the face when one is found.
+  * the photo gets a painter's tonal push first (local contrast, a gentle S-curve, vibrance);
+  * the two finest brushes work harder along outlines, and the finest is kept for the face when one is found;
+  * the paint fills the photo's rectangle exactly (pad=0 by default), so the edges are clean and straight.
 
 Usage:
     p = Painterly(rgb_image)              # PIL image or HxWx3 uint8 array
@@ -49,11 +51,12 @@ LIGHT /= np.linalg.norm(LIGHT)
 
 
 class Painterly:
-    def __init__(self, photo, pad=26, seed=11):
+    def __init__(self, photo, pad=0, seed=11):
         self.src = np.ascontiguousarray(np.asarray(photo, dtype=np.float32)[..., :3] / 255.0)
         self.h, self.w = self.src.shape[:2]
         self.pad = pad
         self.k = max(self.h, self.w) / 800.0            # brush scale: the same look at any resolution
+        self.src = enhance(self.src, self.k)            # what the brush paints toward
         self.rng = np.random.default_rng(seed)
         cv2.setRNGSeed(seed)
         H, W = self.h + 2 * pad, self.w + 2 * pad
@@ -66,7 +69,7 @@ class Painterly:
         self.canvas[:] = GROUND
         self.canvas *= (1 + 0.035 * self.weave)[..., None]
         self.height = np.zeros((H, W), np.float32)
-        self.angle = self.strength = None
+        self.angle = self.strength = self.edge = None
         self.face = None
         self.face_mask = None
         self.eyes = None
@@ -100,6 +103,7 @@ class Painterly:
         # calm areas (backdrop, smooth cheeks) get a diagonal with a slow wander instead of following the
         # faint vignette gradient, which would otherwise paint concentric swirls
         rel = self.strength / (float(np.percentile(self.strength, 90)) + 1e-6)
+        self.edge = np.clip(rel - 0.15, 0, 1).astype(np.float32)   # 0 in flat areas, 1 on strong outlines
         edge = np.clip((rel - 0.10) / 0.30, 0, 1) * np.clip(coh * 2.0, 0, 1)
         wander = cv2.GaussianBlur(noise((self.h, self.w), 1.0), (0, 0), 30 * self.k)
         wander *= 0.45 / (wander.std() + 1e-6)
@@ -165,13 +169,19 @@ class Painterly:
         p, h, w = self.pad, self.h, self.w
         diff = np.sqrt(((self.canvas[p:p + h, p:p + w] - ref) ** 2).sum(2))
         g = max(2, math.ceil(R))                         # one start per brush-sized cell, at any resolution
-        hb, wb = h // g, w // g
-        cells = diff[:hb * g, :wb * g].reshape(hb, g, wb, g).transpose(0, 2, 1, 3).reshape(hb, wb, g * g)
+        hb, wb = -(-h // g), -(-w // g)                  # cells along the right and bottom edges count too
+
+        def cells_of(a):
+            a = np.pad(a, ((0, hb * g - h), (0, wb * g - w)), mode="edge")
+            return a.reshape(hb, g, wb, g).transpose(0, 2, 1, 3).reshape(hb, wb, g * g)
+        cells = cells_of(diff)
         mean, worst = cells.mean(2), cells.argmax(2)
         limit = np.full((hb, wb), thresh, np.float32)
         last = layer == len(LAYERS) - 1
+        if layer >= len(LAYERS) - 2 and self.edge is not None:
+            limit *= 1 - 0.55 * cells_of(self.edge).mean(2)   # finest brushes work harder along outlines
         if self.face_mask is not None:
-            fm = self.face_mask[g // 2:hb * g:g, g // 2:wb * g:g][:hb, :wb]
+            fm = cells_of(self.face_mask)[:, :, (g // 2) * g + g // 2]
             limit *= 1 - 0.40 * fm                       # be more exacting on the face
             if last:
                 limit[fm < 0.08] = np.inf                # the finest brush only works on the face
@@ -277,20 +287,35 @@ class Painterly:
         """The canvas lit from the upper left: impasto ridges catch light and cast a little shade,
         the weave shows faintly, and a soft varnish sheen sits on the thickest paint."""
         hgt = cv2.GaussianBlur(self.height, (0, 0), 1.2 * max(1.0, self.k)) + 0.06 * self.weave
+        # a light unsharp mask on the paint: crisp stroke edges, like fresh paint, without halos
+        paint = np.clip(self.canvas * 1.3 - cv2.GaussianBlur(self.canvas, (0, 0), 0.8) * 0.3, 0, 1)
         gx = cv2.Sobel(hgt, cv2.CV_32F, 1, 0, ksize=3) / 8.0
         gy = cv2.Sobel(hgt, cv2.CV_32F, 0, 1, ksize=3) / 8.0
         nx, ny = -gx * bump, -gy * bump
         inv = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
         lx, ly, lz = LIGHT
         diffuse = (nx * lx + ny * ly + lz) * inv
-        shade = 1.0 + (diffuse - lz) * 1.5
+        shade = 1.0 + (diffuse - float(diffuse.mean())) * 1.5   # relief, without darkening the picture overall
         hv = LIGHT + np.array([0, 0, 1], np.float32)
         hv /= np.linalg.norm(hv)
         spec = np.clip((nx * hv[0] + ny * hv[1] + hv[2]) * inv, 0, 1) ** 70 * 0.16
-        out = self.canvas * shade[..., None] + spec[..., None] * np.array([1.0, 0.97, 0.9], np.float32)
-        # varnish: a touch more depth in the darks and warmth overall
-        out = np.clip(out, 0, 1) ** 1.04 * np.array([1.01, 1.0, 0.98], np.float32)
+        out = paint * shade[..., None] + spec[..., None] * np.array([1.0, 0.97, 0.9], np.float32)
+        out = np.clip(out, 0, 1) * np.array([1.01, 1.0, 0.98], np.float32)   # varnish: a touch of warmth
         return np.clip(out, 0, 1).astype(np.float32)
+
+
+def enhance(src, k=1.0):
+    """A painter doesn't copy the photo's tones: local contrast ("clarity") from a wide blur, a gentle
+    S-curve, and vibrance that lifts muted colours more than saturated ones."""
+    L = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY)
+    wide = cv2.GaussianBlur(L, (0, 0), max(6.0, 22.0 * k))
+    l = L + 0.16 * (L - wide)
+    l = np.clip(l + 0.25 * l * (1 - l) * (2 * l - 1), 0, 1)
+    c = src + (l - L)[..., None]
+    mx, mn = c.max(2), c.min(2)
+    sat = np.where(mx > 1e-4, (mx - mn) / np.maximum(mx, 1e-4), 0)
+    boost = (1 + 0.14 * (1 - sat))[..., None]
+    return np.ascontiguousarray(np.clip(l[..., None] + (c - l[..., None]) * boost, 0, 1).astype(np.float32))
 
 
 def load_image(path):

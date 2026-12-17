@@ -46,14 +46,15 @@ Views: **Side by side** (the default: your photo on the left, the painting formi
 phone they stack), **Painting**, **Photo**, **Flow** (hue shows stroke direction) and **Compare** (move the pointer
 to slide between photo and painting). **Z** zooms both pictures together, following the pointer.
 
-Before painting, the web engine gives the photo a painter's tonal push (a little local contrast and vibrance), the two
+Both engines (web and desktop) work the same way. Before painting, the engine gives the photo a painter's tonal push (a little local contrast and vibrance), the two
 finest brushes concentrate on outlines, the paint layer gets a light sharpen, and the painting fills the photo's
 rectangle exactly with clean edges. Speed 1×–8×. Pictures are painted at up to
 1280 px on the long side; **Save PNG** downloads that.
 
 ## Desktop studio
 
-`studio.py` is the same studio as a pygame window, using the Python engine `painterly.py`. It adds face detection
+`studio.py` is the same studio as a pygame window, using the Python engine `painterly.py`, with the same Side by
+side default view, clean edges and tonal treatment. It adds face detection
 (finer brushwork on faces) and saves at full size (long side up to 1600 px), painted again in the background.
 
 ```bash
@@ -73,7 +74,7 @@ OpenCV 5 removed the Haar face detectors, hence the `<5` pin.
 | `Space` | Pause or resume |
 | `R` | Paint the same photo again |
 | `S` | Save the finished painting |
-| `1`–`5` | Side by side, Painting, Photo, Flow, Compare (web) |
+| `1`–`5` | Side by side, Painting, Photo, Flow, Compare |
 | `Z` | Look closer (when finished) |
 | `+` / `-` | Speed |
 | `Tab`, `Enter` | Move between and press controls |
