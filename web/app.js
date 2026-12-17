@@ -19,10 +19,9 @@ const DESCRIBE = [
   "Lighting the relief of the paint, then a thin varnish sheen.",
 ];
 const SUBJECT = 1, FLOW = 2, PAINT = 3, FACE = PAINT + LAYERS.length, LIGHT = FACE + 1;
-const GROUPS = [["Prepare", 0, PAINT], ["Paint", PAINT, LIGHT], ["Finish", LIGHT, STAGES.length]];
 const $ = (id) => document.getElementById(id);
 const els = {
-  app: $("app"), head: $("head"), title: $("stageTitle"), sub: $("stageSub"), note: $("stageNote"), segments: $("segments"),
+  app: $("app"), head: $("head"), title: $("stageTitle"), sub: $("stageSub"), note: $("stageNote"),
   viewport: $("viewport"), empty: $("empty"), art: $("artwork"), toast: $("toast"), toolbar: $("toolbar"), legend: $("legend"),
   photo: $("photoC"), flow: $("flowC"), paint: $("paintC"), lit: $("litC"), height: $("heightC"), mark: $("markC"),
   scan: $("scanline"), split: $("split"), tagL: $("tagLeft"), tagR: $("tagRight"),
@@ -39,17 +38,12 @@ const S = { job: null, gen: null, stage: -1, progress: new Array(STAGES.length).
 // ---------------------------------------------------------------- timeline
 function buildTimeline() {
   els.timeline.innerHTML = "";
-  els.segments.innerHTML = "";
-  for (const [name, a, b] of GROUPS) {
-    const g = document.createElement("li"); g.className = "group"; g.textContent = name; els.timeline.append(g);
-    for (let i = a; i < b; i++) {
-      const li = document.createElement("li");
-      li.className = "step"; li.dataset.i = i;
-      li.innerHTML = `<span class="dot"></span><span class="name">${STAGES[i]}</span><span class="pct"></span><span class="bar" hidden></span>`;
-      els.timeline.append(li);
-    }
-  }
-  for (let i = 0; i < STAGES.length; i++) els.segments.append(document.createElement("i"));
+  STAGES.forEach((name, i) => {
+    const li = document.createElement("li");
+    li.className = "step"; li.dataset.i = i; li.title = DESCRIBE[i];
+    li.innerHTML = `<span class="dot"></span><span class="name">${name}</span><span class="pct"></span><span class="meter"></span>`;
+    els.timeline.append(li);
+  });
 }
 
 function setStage(i) {
@@ -60,26 +54,28 @@ const progress = (p) => { if (S.stage >= 0 && S.stage < STAGES.length) S.progres
 const overall = () => S.progress.reduce((a, b) => a + b, 0) / STAGES.length;
 
 function renderProgress() {
-  const steps = els.timeline.querySelectorAll(".step"), segs = els.segments.children;
+  const steps = els.timeline.querySelectorAll(".step");
   steps.forEach((li) => {
     const i = +li.dataset.i, st = !S.job ? "" : i < S.stage ? "done" : i === S.stage ? "active" : "";
-    if (li.dataset.st !== st) { li.className = "step " + st; li.dataset.st = st; li.querySelector(".bar").hidden = st !== "active"; }
+    if (li.dataset.st !== st) {
+      li.className = "step " + st; li.dataset.st = st;
+      if (st === "active") { li.setAttribute("aria-current", "step"); li.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" }); }
+      else li.removeAttribute("aria-current");
+    }
     if (st === "active") {
-      li.style.setProperty("--p", S.progress[i]);
-      li.querySelector(".bar").style.setProperty("--p", S.progress[i]);
+      li.querySelector(".meter").style.setProperty("--p", S.progress[i]);
       li.querySelector(".pct").textContent = S.paused ? "paused" : `${Math.round(S.progress[i] * 100)}%`;
     } else li.querySelector(".pct").textContent = "";
   });
-  [...segs].forEach((s, i) => { s.className = i < S.stage ? "done" : ""; s.style.setProperty("--p", i < S.stage ? 1 : i === S.stage ? S.progress[i] : 0); });
   const t = elapsed();
   els.strokes.textContent = (S.job ? S.job.strokes : 0).toLocaleString("en-US");
   els.time.textContent = `${t.toFixed(1)} s`;
   if (S.done) {
-    els.title.textContent = "Finished";
+    els.title.textContent = "Finished painting";
     els.sub.textContent = `${S.job.strokes.toLocaleString("en-US")} strokes in ${t.toFixed(1)} s`;
-    els.note.textContent = "Z to look closer · S to save";
-    els.desc.textContent = S.faces && S.faces.length ? "Finished. The face was painted with brushes sized to it; compare the two sides, or zoom in with Z."
-      : "Finished. Compare the two sides, switch views below, or zoom in with Z.";
+    els.note.textContent = "100%";
+    els.desc.textContent = S.faces && S.faces.length ? "The face was painted with brushes sized to it. Look closer to compare the brushwork with the photo."
+      : "Look closer to see the brushwork, drag across Compare, or save it.";
   } else if (S.stage >= 0) {
     els.title.textContent = STAGES[S.stage];
     els.sub.textContent = `Stage ${S.stage + 1} of ${STAGES.length}`;
@@ -110,7 +106,7 @@ function renderView() {
   els.side.hidden = !side;
   els.artTag.hidden = !side;
   els.artTag.textContent = right === "subject" ? S.subject || "Looking for faces" : right === "flow" ? "Flow"
-    : right === "canvas" ? "Canvas" : S.done ? "Painting" : S.stage === FACE && S.sublayer ? `Painting the face · ${S.sublayer}` : "Painting live";
+    : right === "canvas" ? "The canvas" : S.done ? "The painting" : S.stage === FACE && S.sublayer ? `Painting the face: ${S.sublayer.toLowerCase()}` : "Painting live";
   els.photo.classList.toggle("show", show.photo);
   els.flow.classList.toggle("show", show.flow);
   els.paint.classList.toggle("show", show.paint);
@@ -129,14 +125,13 @@ function renderView() {
   }
   for (const b of document.querySelectorAll("#speeds button")) b.setAttribute("aria-pressed", String(+b.dataset.speed === S.speed));
   els.zoom.hidden = !S.done;
-  els.zoom.querySelector("span").textContent = S.zoomed ? "Zoom out" : "Zoom in";
+  els.zoom.querySelector("span").textContent = S.zoomed ? "Step back" : "Look closer";
   els.pause.disabled = !S.gen;
-  els.pause.querySelector("span").textContent = S.paused ? "Resume" : "Pause";
+  els.pause.setAttribute("aria-label", S.paused ? "Resume" : "Pause");
+  els.pause.title = S.paused ? "Resume (Space)" : "Pause (Space)";
   $("pauseIcon").innerHTML = S.paused ? '<path d="M8 5l11 7-11 7z" fill="currentColor"/>' : '<path d="M8 5v14M16 5v14"/>';
   els.restart.disabled = !S.job;
   els.save.disabled = !S.painted;
-  els.save.classList.toggle("primary", S.painted);
-  els.open.classList.toggle("primary", !S.painted);
 }
 
 function place(el, x, y, w, h) { Object.assign(el.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` }); }
@@ -144,21 +139,21 @@ function place(el, x, y, w, h) { Object.assign(el.style, { left: `${x}px`, top: 
 // One picture centred, or two side by side; on a tall screen the pair stacks, whichever shows them larger
 function fitArtwork() {
   if (!S.job) return;
-  const W = S.job.w + 2 * PAD, H = S.job.h + 2 * PAD, gap = 16;
-  const vw = els.viewport.clientWidth, vh = els.viewport.clientHeight;
+  const W = S.job.w + 2 * PAD, H = S.job.h + 2 * PAD, gap = Math.max(28, els.viewport.clientWidth * 0.03), m = 10; // m leaves room for the print border
+  const vw = els.viewport.clientWidth - 2 * m, vh = els.viewport.clientHeight - 2 * m;
   if (S.layout !== "side") {
     const s = Math.min(vw / W, vh / H);
-    place(els.art, (vw - W * s) / 2, (vh - H * s) / 2, W * s, H * s);
+    place(els.art, m + (vw - W * s) / 2, m + (vh - H * s) / 2, W * s, H * s);
     return;
   }
   const across = Math.min((vw - gap) / (2 * W), vh / H), stacked = Math.min(vw / W, (vh - gap) / (2 * H));
   const sideways = vw >= 700 || across >= stacked; // left and right, except on a phone
   const s = sideways ? across : stacked, w = W * s, h = H * s;
   if (sideways) {
-    const x = (vw - 2 * w - gap) / 2, y = (vh - h) / 2;
+    const x = m + (vw - 2 * w - gap) / 2, y = m + (vh - h) / 2;
     place(els.side, x, y, w, h); place(els.art, x + w + gap, y, w, h);
   } else {
-    const x = (vw - w) / 2, y = (vh - 2 * h - gap) / 2;
+    const x = m + (vw - w) / 2, y = m + (vh - 2 * h - gap) / 2;
     place(els.side, x, y, w, h); place(els.art, x, y + h + gap, w, h);
   }
 }
@@ -203,12 +198,10 @@ async function start(source, name) {
   S.gen = pipeline();
   els.lit.style.opacity = 0;
   els.artInner.style.transform = els.sideInner.style.transform = "";
-  els.empty.hidden = true; els.art.hidden = false; els.head.hidden = false; els.toolbar.hidden = false;
-  els.file.textContent = `${name} · ${bmp.width}×${bmp.height}`;
-  document.title = `${name} · Oil Painting Studio`;
+  els.empty.hidden = true; els.viewport.hidden = false; els.art.hidden = false; els.head.hidden = false; els.toolbar.hidden = false;
+  els.file.textContent = `${name}, ${bmp.width} × ${bmp.height}`;
+  document.title = `Painting ${name}`;
   renderView();
-  els.art.animate([{ transform: "scale(.94)", opacity: 0 }, { transform: "scale(1)", opacity: 1 }],
-    { duration: 450, easing: "cubic-bezier(.2,1.4,.4,1)" });
 }
 
 function* pipeline() {
@@ -313,6 +306,7 @@ function tick() {
   if (S.gen) {
     const holding = S.paused && S.stage < PAINT;
     if (!holding && S.gen.next().done) S.gen = null;
+    document.documentElement.classList.toggle("busy", !!S.gen && !S.paused);
   }
   if (S.job) { renderProgress(); renderView(); }
   requestAnimationFrame(tick);
